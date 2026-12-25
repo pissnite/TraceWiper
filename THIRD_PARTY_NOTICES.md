@@ -45,7 +45,7 @@ the GPLv3/LGPLv3 components included in that release, at no more than the cost
 of physically performing the distribution. The exact FFmpeg source archive
 for the bundled 9.1-branch build is also attached to the release as
 `ffmpeg-n9.1-60-g6e8d120833.tar.gz` (SHA-256
-`4a9fcb568683d5a33cdba0ce9f9d75b03ddf583e3062ec74ffd6e541af3f58d4`).
+`0f3628e8c598be73b22d0f0d84ad548647f0a30e56d46ece072087363db9db2d`).
 Requests can be made through the repository issue tracker:
 https://github.com/pissnite/TraceWiper/issues
 

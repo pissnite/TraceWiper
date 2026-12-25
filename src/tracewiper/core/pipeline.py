@@ -19,11 +19,25 @@ def process_file(
     deep_clean: bool = True,
     force_transcode: bool = True,
     cancel_event: threading.Event | None = None,
+    expected_stat: tuple[int, int] | None = None,
 ) -> ProcessResult:
     """Clean or convert one file, never modifying the original."""
     path = Path(source)
     action = Action(action) if not isinstance(action, Action) else action
     kind = detect_kind(path)
+    if expected_stat is not None:
+        try:
+            current = path.lstat()
+        except OSError:
+            current = None
+        if current is None or (current.st_dev, current.st_ino) != expected_stat:
+            return ProcessResult(
+                source=path,
+                kind=kind,
+                action=action,
+                success=False,
+                error="Source file changed since it was added; re-add it and try again.",
+            )
     if kind is None:
         return ProcessResult(
             source=path,

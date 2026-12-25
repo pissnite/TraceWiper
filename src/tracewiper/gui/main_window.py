@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import re
+import stat
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -59,6 +60,10 @@ STATUS_TOKEN_KEYS = {
 }
 
 
+MAX_FOLDER_FILES = 5000
+MAX_FOLDER_BYTES = 64 * 1024 * 1024 * 1024
+
+
 @dataclass
 class FileEntry:
     path: Path
@@ -70,6 +75,8 @@ class FileEntry:
     detail: str = ""
     tooltip: str = ""
     extra: dict = field(default_factory=dict)
+    source_dev: int | None = None
+    source_ino: int | None = None
 
 
 class MainWindow(QMainWindow):
@@ -79,7 +86,9 @@ class MainWindow(QMainWindow):
         self._mode: Action = Action.CLEAN
         self._output_dir: Path | None = None
         self._worker: ProcessWorker | None = None
+        self._worker_jobs: list[tuple] = []
         self._running = False
+        self._scanning = False
         self._dark_mode = False
         self._last_output_dir: Path | None = None
         self._last_dialog_dir: Path = Path.home()
@@ -96,6 +105,9 @@ class MainWindow(QMainWindow):
         self._build_menu()
         self._build_ui()
         self._connect_signals()
+        app = QApplication.instance()
+        if app is not None:
+            app.aboutToQuit.connect(self._shutdown_worker)
         self.select_mode(Action.CLEAN, reset_statuses=False)
         self._refresh_action_state()
         self._update_remove_state()
@@ -430,6 +442,9 @@ class MainWindow(QMainWindow):
         version_label.setObjectName("footerLabel")
         footer.addWidget(version_label)
         main.addLayout(footer)
+        # Filenames and summaries are plain text, never Qt AutoText rich text.
+        for label in self.findChildren(QLabel):
+            label.setTextFormat(Qt.TextFormat.PlainText)
 
     def _connect_signals(self) -> None:
         self._drop_zone.pathsDropped.connect(self.add_paths)
@@ -495,34 +510,87 @@ class MainWindow(QMainWindow):
 
     def add_paths(self, paths) -> tuple[int, int]:
         """Add files/folders; returns (number_added, number_unsupported)."""
-        if self._running:
+        if self._running or self._scanning:
             return 0, 0
+        self._scanning = True
+        try:
+            return self._add_paths_impl(paths)
+        finally:
+            self._scanning = False
+
+    def _add_paths_impl(self, paths) -> tuple[int, int]:
         existing = {entry.path.resolve() for entry in self._entries}
         new_entries: list[FileEntry] = []
         unsupported = 0
         duplicates = 0
+        skipped_generated = 0
+        scan_errors: list[str] = []
         candidates: list[Path] = []
+        total_bytes = 0
+        processed = 0
+        scan_stopped = False
+
+        def progress_tick() -> None:
+            nonlocal processed
+            processed += 1
+            if processed % 100 == 0:
+                QApplication.processEvents()
+
         for raw in paths:
+            if scan_stopped:
+                break
             path = Path(str(raw)).expanduser()
             if path.is_dir():
                 found: list[Path] = []
-                for dirpath, dirnames, filenames in os.walk(path):
-                    dirnames[:] = sorted(d for d in dirnames if not d.startswith("."))
+
+                def on_walk_error(exc: OSError) -> None:
+                    scan_errors.append(str(exc.filename or exc))
+
+                for dirpath, dirnames, filenames in os.walk(
+                    path, onerror=on_walk_error, followlinks=False
+                ):
+                    current = Path(dirpath)
+                    dirnames[:] = sorted(
+                        d for d in dirnames
+                        if not d.startswith(".") and not (current / d).is_symlink()
+                    )
                     for filename in sorted(filenames):
-                        # Skip hidden files and TraceWiper's own previous outputs when
-                        # scanning a folder, so a second Add Folder does not re-clean them.
+                        progress_tick()
                         if filename.startswith("."):
+                            continue
+                        candidate = current / filename
+                        try:
+                            st = candidate.lstat()
+                        except OSError:
+                            unsupported += 1
+                            continue
+                        if not stat.S_ISREG(st.st_mode):
+                            unsupported += 1
                             continue
                         generated = re.match(
                             r"^(.*)_(?:clean|converted)(?:_\d+)?$",
-                            Path(filename).stem,
+                            candidate.stem,
                             re.IGNORECASE,
                         )
                         if generated:
-                            source_sibling = Path(dirpath) / f"{generated.group(1)}{Path(filename).suffix}"
+                            source_sibling = current / f"{generated.group(1)}{candidate.suffix}"
                             if source_sibling.exists():
+                                skipped_generated += 1
                                 continue
-                        found.append(Path(dirpath) / filename)
+                        if len(candidates) + len(found) >= MAX_FOLDER_FILES:
+                            scan_errors.append(
+                                f"folder scan capped at {MAX_FOLDER_FILES} files"
+                            )
+                            scan_stopped = True
+                            break
+                        if total_bytes + st.st_size > MAX_FOLDER_BYTES:
+                            scan_errors.append("folder scan capped at 64 GB total")
+                            scan_stopped = True
+                            break
+                        total_bytes += st.st_size
+                        found.append(candidate)
+                    if scan_stopped:
+                        break
                 candidates.extend(found)
             elif path.is_file():
                 candidates.append(path)
@@ -547,12 +615,23 @@ class MainWindow(QMainWindow):
                 duplicates += 1
                 continue
             try:
-                size = absolute.stat().st_size
+                st = absolute.lstat()
             except OSError:
                 unsupported += 1
                 continue
+            if not stat.S_ISREG(st.st_mode):
+                unsupported += 1
+                continue
             existing.add(real_key)
-            new_entries.append(FileEntry(path=absolute, kind=kind, size=size))
+            new_entries.append(
+                FileEntry(
+                    path=absolute,
+                    kind=kind,
+                    size=st.st_size,
+                    source_dev=st.st_dev,
+                    source_ino=st.st_ino,
+                )
+            )
 
         if new_entries:
             # A new run starts fresh; previous result badges are reset.
@@ -571,6 +650,10 @@ class MainWindow(QMainWindow):
             parts.append(f"{unsupported} unsupported skipped")
         if duplicates:
             parts.append(f"{duplicates} already added")
+        if skipped_generated:
+            parts.append(f"{skipped_generated} previous output(s) skipped")
+        if scan_errors:
+            parts.append(f"{len(scan_errors)} scan issue(s)")
         self._count_label.setText("  |  ".join(parts))
         self._file_stack.setCurrentIndex(1 if self._entries else 0)
         self._refresh_action_state()
@@ -834,7 +917,7 @@ class MainWindow(QMainWindow):
 
         self._reset_statuses(update_table=False)
         self._hide_summary()
-        jobs: list[tuple[int, Path]] = []
+        jobs: list[tuple] = []
         for index, entry in enumerate(self._entries):
             if self._mode is Action.CONVERT and entry.kind is MediaKind.IMAGE:
                 entry.status = "Skipped"
@@ -842,7 +925,13 @@ class MainWindow(QMainWindow):
                 entry.tooltip = "Images are skipped in Convert to MP4 mode. Switch to Clean Metadata to clean photos."
                 self._update_row(index)
             else:
-                jobs.append((index, entry.path))
+                expected = (
+                    (entry.source_dev, entry.source_ino)
+                    if entry.source_dev is not None and entry.source_ino is not None
+                    else None
+                )
+                jobs.append((index, entry.path) if expected is None else (index, entry.path, expected))
+        self._worker_jobs = list(jobs)
 
         self._progress_bar.setValue(0)
         self._progress_bar.setVisible(True)
@@ -884,14 +973,13 @@ class MainWindow(QMainWindow):
         entry.detail = "Working…"
         entry.tooltip = "Processing this file…"
         self._update_row(row)
-        total = len(self._worker._jobs) if self._worker is not None else 0
-        # Position within the job list for a friendly progress message.
+        total = len(self._worker_jobs)
+        # Position within the snapshot job list for a friendly progress message.
         position = 1
-        if self._worker is not None:
-            for index, (job_row, _path) in enumerate(self._worker._jobs, start=1):
-                if job_row == row:
-                    position = index
-                    break
+        for index, job in enumerate(self._worker_jobs, start=1):
+            if job[0] == row:
+                position = index
+                break
         self._progress_label.setText(f"Processing {position} of {total}: {entry.path.name}")
         item = self._table.item(row, 0)
         if item is not None:
@@ -1041,7 +1129,7 @@ class MainWindow(QMainWindow):
             entry = self._entries[row]
             if entry.output is not None and entry.output.exists():
                 self._last_output_dir = entry.output.parent
-                self.open_last_output_folder()
+                QDesktopServices.openUrl(QUrl.fromLocalFile(str(entry.output)))
 
     def metadata_policy_text(self) -> str:
         """Return the exact scanned/removed field report shown in Help."""
@@ -1100,8 +1188,9 @@ class MainWindow(QMainWindow):
             "mode: copy audited H.264/HEVC video and re-encode audio to fresh AAC; other video codecs are transcoded."
             "<br><br>"
             "<b>Retained fields</b><br>"
-            "The stream language tag, generic handler names (VideoHandler/SoundHandler), empty MP4 metadata/padding "
-            "shells and display width/height/rotation are retained; they contain no personal metadata."
+            "The stream language tag (normalized to 'und'), generic handler names (VideoHandler/SoundHandler/DataHandler), "
+            "empty MP4 metadata/padding shells and display width/height/rotation are retained; they contain no "
+            "personal metadata."
             "<br><br>"
             "<b>Resolution and verification scope</b><br>"
             "Image/video width, height and rotation are part of the media content needed to display it, not hidden "
@@ -1134,6 +1223,11 @@ class MainWindow(QMainWindow):
         )
         box.setStandardButtons(QMessageBox.StandardButton.Ok)
         box.exec()
+
+    def _shutdown_worker(self) -> None:
+        if self._worker is not None:
+            self._worker.cancel()
+            self._worker.wait(8000)
 
     def closeEvent(self, event) -> None:  # type: ignore[override]
         if self._worker is not None:

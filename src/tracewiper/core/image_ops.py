@@ -10,8 +10,9 @@ import io
 import os
 import re
 import shutil
+import stat
 import struct
-import subprocess
+import tempfile
 import threading
 import zlib
 from dataclasses import dataclass
@@ -19,9 +20,15 @@ from pathlib import Path
 
 from PIL import Image, ImageOps, UnidentifiedImageError
 
-from .constants import JPEG_EXTENSIONS, RAW_EXTENSIONS, create_private_workdir, publish_output
+from .constants import (
+    JPEG_EXTENSIONS,
+    RAW_EXTENSIONS,
+    cleanup_workdir,
+    create_private_workdir,
+    publish_output,
+)
 from .models import Action, MediaKind, ProcessResult, VerificationReport
-from .tools import filesystem_metadata_audit, jpegtran_path
+from .tools import env_value, filesystem_metadata_audit, jpegtran_path, run_process
 
 try:  # Optional HEIC/HEIF support
     from pillow_heif import register_heif_opener
@@ -31,14 +38,27 @@ try:  # Optional HEIC/HEIF support
 except Exception:  # pragma: no cover - depends on optional package
     HEIF_AVAILABLE = False
 
-# Allow large camera panoramas while still bounding hostile inputs.
-Image.MAX_IMAGE_PIXELS = 150_000_000
+def _env_mb(name: str, default_mb: int, *, max_mb: int) -> int:
+    raw = env_value(name)
+    if raw is None:
+        return default_mb * 1024 * 1024
+    try:
+        value = int(float(raw))
+    except (ValueError, TypeError):
+        return default_mb * 1024 * 1024
+    if not (1 <= value <= max_mb):
+        return default_mb * 1024 * 1024
+    return value * 1024 * 1024
+
+
 # Whole-file byte budgets prevent compressed/sparse files from exhausting RAM.
-MAX_IMAGE_INPUT_BYTES = int(os.environ.get("TRACEWIPER_MAX_IMAGE_INPUT_MB", "512")) * 1024 * 1024
-MAX_IMAGE_OUTPUT_BYTES = int(os.environ.get("TRACEWIPER_MAX_IMAGE_OUTPUT_MB", "1024")) * 1024 * 1024
+MAX_IMAGE_INPUT_BYTES = _env_mb("TRACEWIPER_MAX_IMAGE_INPUT_MB", 128, max_mb=4096)
+MAX_IMAGE_OUTPUT_BYTES = _env_mb("TRACEWIPER_MAX_IMAGE_OUTPUT_MB", 256, max_mb=4096)
 # Decoded pixel/memory budgets account for frame copies and RGBA conversion.
 MAX_MULTIFRAME_PIXELS = 100_000_000
+MAX_FRAMES = 4096
 MAX_IMAGE_MEMORY_BYTES = 1536 * 1024 * 1024
+Image.MAX_IMAGE_PIXELS = MAX_MULTIFRAME_PIXELS
 
 
 def _read_limited(path: Path, limit: int | None = None) -> bytes:
@@ -73,6 +93,13 @@ WEBP_FEATURE_FLAGS = 0x10 | 0x02  # Alpha | Animation
 JPEG_REMOVABLE_MARKERS = set(range(0xE0, 0xF0)) | {0xFE}
 JPEG_STANDALONE_MARKERS = {0x01, 0xD8, 0xD9, *range(0xD0, 0xD8)}
 JPEG_SOF_MARKERS = {0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF}
+# Structural markers only. Any other marker segment (DNL, EXP, APPn, COM,
+# reserved markers) is metadata and is stripped/flagged.
+JPEG_STRUCTURAL_MARKERS = (
+    JPEG_SOF_MARKERS
+    | {0x01, 0xD8, 0xD9, 0xDA, 0xDB, 0xC4, 0xCC, 0xDD}
+    | set(range(0xD0, 0xD8))
+)
 
 TIFF_FORBIDDEN_TAGS: dict[int, str] = {
     270: "Image description",
@@ -104,6 +131,9 @@ TIFF_FORBIDDEN_TAGS: dict[int, str] = {
 
 class ImageCleanError(RuntimeError):
     """A user-presentable image processing error."""
+
+
+INSPECT_FAILED_LABEL = "Could not inspect metadata (inspection failed)"
 
 
 # ---------------------------------------------------------------------------
@@ -283,6 +313,8 @@ def jpeg_metadata_names(segments: list[JpegSegment]) -> list[str]:
             label = "Comment"
         elif 0xE0 <= marker <= 0xEF:
             label = f"APP{marker - 0xE0} metadata"
+        elif marker not in JPEG_STRUCTURAL_MARKERS:
+            label = f"JPEG non-structural marker 0x{marker:02X}"
         if label and label not in names:
             names.append(label)
     return names
@@ -295,8 +327,15 @@ def jpeg_exif_orientation(segments: list[JpegSegment]) -> int:
     return 1
 
 
-def _jpegtran_transform(jpegtran: str, data: bytes, orientation: int) -> bytes | None:
-    """Losslessly transform a JPEG in memory (stdin -> stdout, no temp copy on disk)."""
+def _jpegtran_transform(
+    jpegtran: str,
+    data: bytes,
+    orientation: int,
+    *,
+    copy_all: bool = False,
+    cancel_event: threading.Event | None = None,
+) -> bytes | None:
+    """Losslessly transform a JPEG via temp files and hardened subprocess controls."""
     flags = {
         2: ["-flip", "horizontal"],
         3: ["-rotate", "180"],
@@ -308,20 +347,30 @@ def _jpegtran_transform(jpegtran: str, data: bytes, orientation: int) -> bytes |
     }.get(orientation)
     if not flags:
         return None
+    timeout = min(600.0, max(60.0, 60.0 + len(data) / (4 * 1024 * 1024)))
+    tmpdir = Path(tempfile.mkdtemp(prefix="tracewiper-jpeg-"))
     try:
-        proc = subprocess.run(
-            [jpegtran, "-copy", "none", "-perfect", *flags],
-            input=data,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            timeout=60,
-            start_new_session=True,
+        in_path = tmpdir / "input.jpg"
+        out_path = tmpdir / "output.jpg"
+        in_path.write_bytes(data)
+        rc, _stderr, canceled = run_process(
+            [jpegtran, "-copy", "all" if copy_all else "none", "-perfect", *flags],
+            stdin_path=in_path,
+            stdout_path=out_path,
+            timeout=timeout,
+            cancel_event=cancel_event,
         )
-    except (OSError, subprocess.TimeoutExpired):
+        if canceled:
+            raise InterruptedError("Cancelled.")
+        if rc == 0 and out_path.is_file() and out_path.stat().st_size > 0:
+            return out_path.read_bytes()
         return None
-    if proc.returncode == 0 and proc.stdout:
-        return proc.stdout
-    return None
+    except InterruptedError:
+        raise
+    except OSError:
+        return None
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
 
 
 # ---------------------------------------------------------------------------
@@ -509,18 +558,13 @@ def _fresh_copy(frame: Image.Image) -> Image.Image:
     return fresh
 
 
-def _has_trailing_data(path: Path) -> bool:
+def _has_trailing_data_bytes(data: bytes, ext: str) -> bool:
     """Detect appended bytes for formats with a simple self-declared length."""
-    ext = path.suffix.lower()
-    try:
-        data = _read_limited(path)
-    except (OSError, ImageCleanError):
-        return False
     if ext == ".bmp":
         if len(data) < 6:
             return False
         declared = int.from_bytes(data[2:6], "little")
-        return 0 < declared < len(data)
+        return declared != 0 and declared != len(data)
     if ext in (".avif", ".heic", ".heif"):
         pos = 0
         total = len(data)
@@ -541,10 +585,22 @@ def _has_trailing_data(path: Path) -> bool:
     return False
 
 
-def _pillow_metadata_names(path: Path) -> list[str]:
-    names: list[str] = []
+def _has_trailing_data(path: Path) -> bool:
+    """Detect appended bytes for formats with a simple self-declared length."""
+    ext = path.suffix.lower()
     try:
-        with Image.open(path) as im:
+        data = _read_limited(path)
+    except (OSError, ImageCleanError):
+        return False
+    return _has_trailing_data_bytes(data, ext)
+
+
+def _pillow_metadata_names(path: Path, *, data: bytes | None = None, ext: str | None = None) -> list[str]:
+    names: list[str] = []
+    effective_ext = (ext or path.suffix).lower()
+    try:
+        source = io.BytesIO(data) if data is not None else path
+        with Image.open(source) as im:
             info = im.info
             if info.get("exif") or len(im.getexif()):
                 names.append("EXIF (GPS/camera/timestamps)")
@@ -560,7 +616,11 @@ def _pillow_metadata_names(path: Path) -> list[str]:
                 names.append("Adobe APP14")
             if info.get("dpi"):
                 names.append("Pixel density")
-            if _has_trailing_data(path):
+            if data is not None:
+                trailing = _has_trailing_data_bytes(data, effective_ext)
+            else:
+                trailing = _has_trailing_data(path)
+            if trailing:
                 names.append("Trailing data after image")
             tags = getattr(im, "tag_v2", None)
             if tags is not None:
@@ -582,18 +642,24 @@ def _pillow_metadata_names(path: Path) -> list[str]:
             except Exception:
                 pass
     except Exception:
-        return names
+        return [INSPECT_FAILED_LABEL]
     # Remove duplicates while preserving order (Pillow info and TIFF tags overlap).
     return list(dict.fromkeys(names))
 
 
 def _xmp_orientation(xmp: bytes) -> int:
-    """Extract tiff:Orientation/exif:Orientation from an XMP packet."""
-    match = re.search(rb"(?:tiff:Orientation|exif:Orientation)[^0-9]{0,24}([1-8])", xmp or b"", re.IGNORECASE)
+    """Extract tiff:Orientation/exif:Orientation attributes from an XMP packet."""
+    match = re.search(
+        rb"(?:tiff:Orientation|exif:Orientation)\s*=\s*[\"']([1-8])[\"']",
+        xmp or b"",
+        re.IGNORECASE,
+    )
     return int(match.group(1)) if match else 1
 
 
 _MAX_TEXT_DECOMPRESSED = 4 * 1024 * 1024
+_MAX_TEXT_TOTAL_DECOMPRESSED = 32 * 1024 * 1024
+_MAX_TEXT_CHUNKS = 4096
 
 
 def _safe_zlib_decompress(data: bytes, max_size: int = _MAX_TEXT_DECOMPRESSED) -> bytes | None:
@@ -611,7 +677,7 @@ def _safe_zlib_decompress(data: bytes, max_size: int = _MAX_TEXT_DECOMPRESSED) -
         return None
 
 
-def _png_text_payload(chunk: "PngChunk") -> tuple[str, bytes] | None:
+def _png_text_payload(chunk: "PngChunk", *, max_decompressed: int = _MAX_TEXT_DECOMPRESSED) -> tuple[str, bytes] | None:
     payload = chunk.payload
     try:
         if chunk.ctype == b"tEXt":
@@ -621,7 +687,7 @@ def _png_text_payload(chunk: "PngChunk") -> tuple[str, bytes] | None:
             keyword, _, rest = payload.partition(b"\x00")
             if not rest:
                 return None
-            text = _safe_zlib_decompress(rest[1:])
+            text = _safe_zlib_decompress(rest[1:], max_size=max_decompressed)
             if text is None:
                 return None
             return keyword.decode("latin1", "replace"), text
@@ -634,7 +700,7 @@ def _png_text_payload(chunk: "PngChunk") -> tuple[str, bytes] | None:
             _lang, _, rest = rest.partition(b"\x00")
             _translated, _, text = rest.partition(b"\x00")
             if compressed:
-                text = _safe_zlib_decompress(text)
+                text = _safe_zlib_decompress(text, max_size=max_decompressed)
                 if text is None:
                     return None
             return keyword.decode("latin1", "replace"), text
@@ -643,14 +709,33 @@ def _png_text_payload(chunk: "PngChunk") -> tuple[str, bytes] | None:
     return None
 
 
+def _png_text_keyword(chunk: "PngChunk") -> str:
+    try:
+        return chunk.payload.partition(b"\x00")[0].decode("latin1", "replace")
+    except Exception:
+        return ""
+
+
 def png_xmp_orientation(chunks: list["PngChunk"]) -> int:
+    total_decompressed = 0
+    seen_chunks = 0
     for chunk in chunks:
         if chunk.ctype not in (b"tEXt", b"zTXt", b"iTXt"):
             continue
-        parsed = _png_text_payload(chunk)
+        seen_chunks += 1
+        if seen_chunks > _MAX_TEXT_CHUNKS:
+            break
+        # Check the keyword before decompressing: never inflate non-XMP chunks.
+        if _png_text_keyword(chunk).lower() != "xml:com.adobe.xmp":
+            continue
+        remaining = _MAX_TEXT_TOTAL_DECOMPRESSED - total_decompressed
+        if remaining <= 0:
+            break
+        parsed = _png_text_payload(chunk, max_decompressed=min(_MAX_TEXT_DECOMPRESSED, remaining))
         if parsed is None:
             continue
         keyword, text = parsed
+        total_decompressed += len(text)
         if keyword.lower() == "xml:com.adobe.xmp":
             orientation = _xmp_orientation(text)
             if orientation > 1:
@@ -719,6 +804,10 @@ def _check_frame_budget(im: Image.Image) -> int:
         frame_count = max(1, int(getattr(im, "n_frames", 1) or 1))
     except Exception:
         frame_count = 1
+    if frame_count > MAX_FRAMES:
+        raise ImageCleanError(
+            f"Image has too many frames (limit: {MAX_FRAMES})."
+        )
     width, height = im.size
     pixels = frame_count * width * height
     if pixels > MAX_MULTIFRAME_PIXELS:
@@ -726,9 +815,10 @@ def _check_frame_budget(im: Image.Image) -> int:
             "Image is too large (multi-frame memory limit: "
             f"{MAX_MULTIFRAME_PIXELS // 1_000_000} megapixels total)."
         )
-    # Account for the decoded frame plus at least one copy/conversion buffer.
+    # Account for decoded pixels plus per-frame object/dict/palette overhead
+    # and at least one copy/conversion buffer.
     bpp = max(4, _mode_bytes_per_pixel(im.mode))
-    estimated = pixels * bpp * 2
+    estimated = pixels * bpp * 2 + frame_count * 256 * 1024
     if estimated > MAX_IMAGE_MEMORY_BYTES:
         raise ImageCleanError(
             "Image is too large for the in-memory cleaning budget."
@@ -765,14 +855,26 @@ def _load_frames(im: Image.Image, *, force_rgba: bool = False, orientation_overr
 
 
 def _iter_tiff_pages(pages):
-    for page in pages:
+    """Iteratively walk TIFF pages/SubIFDs with cycle and depth protection."""
+    stack: list[tuple[object, int]] = [(page, 0) for page in reversed(list(pages))]
+    seen: set[object] = set()
+    while stack:
+        page, depth = stack.pop()
+        if depth > 8:
+            continue
+        key = getattr(page, "offset", None)
+        if key is None:
+            key = id(page)
+        if key in seen:
+            continue
+        seen.add(key)
         yield page
         sub_pages = getattr(page, "pages", None)
         if sub_pages:
-            yield from _iter_tiff_pages(sub_pages)
+            stack.extend((sub, depth + 1) for sub in reversed(list(sub_pages)))
 
 
-def _raw_metadata_names(path: Path) -> list[str]:
+def _raw_metadata_names(path: Path, *, data: bytes | None = None) -> list[str]:
     """Report the RAW/DNG metadata categories present in a camera raw file."""
     names: list[str] = []
     has_preview = False
@@ -780,7 +882,8 @@ def _raw_metadata_names(path: Path) -> list[str]:
     try:
         import tifffile
 
-        with tifffile.TiffFile(path) as tif:
+        source = io.BytesIO(data) if data is not None else path
+        with tifffile.TiffFile(source) as tif:
             for page in _iter_tiff_pages(tif.pages):
                 page_tags = {tag.name: tag.value for tag in page.tags.values()}
                 tag_names.update(page_tags)
@@ -790,7 +893,7 @@ def _raw_metadata_names(path: Path) -> list[str]:
                 if any(key in page_tags for key in ("PreviewImage", "ThumbnailImage", "JpgFromRaw", "OtherImage")):
                     has_preview = True
     except Exception:
-        tag_names = set()
+        return [INSPECT_FAILED_LABEL]
 
     def add(label: str) -> None:
         if label not in names:
@@ -827,7 +930,7 @@ def _raw_metadata_names(path: Path) -> list[str]:
     return names
 
 
-def _clean_raw_to_jpeg(source: Path, tmp_out: Path) -> None:
+def _clean_raw_to_jpeg(source: Path, tmp_out: Path, *, data: bytes | None = None) -> None:
     """Decode a camera RAW/DNG with LibRaw and write a clean 8-bit sRGB JPEG."""
     try:
         import numpy as np
@@ -835,7 +938,8 @@ def _clean_raw_to_jpeg(source: Path, tmp_out: Path) -> None:
     except Exception as exc:  # pragma: no cover - depends on optional wheels
         raise ImageCleanError("RAW/DNG support requires the 'rawpy' and 'numpy' packages.") from exc
     try:
-        with rawpy.imread(str(source)) as raw:
+        raw_input = io.BytesIO(data) if data is not None else str(source)
+        with rawpy.imread(raw_input) as raw:
             sizes = raw.sizes
             if sizes.width * sizes.height > 150_000_000:
                 raise ImageCleanError("RAW image is too large (limit: 150 megapixels).")
@@ -976,7 +1080,7 @@ def _strip_jpeg_bytes(data: bytes) -> bytes:
         if seg.marker == 0xD9:
             output += seg.raw
             continue
-        if seg.marker in JPEG_REMOVABLE_MARKERS:
+        if seg.marker not in JPEG_STRUCTURAL_MARKERS:
             if not preserved_app14 and _is_canonical_adobe(seg, components):
                 output += seg.raw
                 preserved_app14 = True
@@ -985,7 +1089,12 @@ def _strip_jpeg_bytes(data: bytes) -> bytes:
     return bytes(output)
 
 
-def _clean_jpeg(source: Path, tmp_out: Path) -> tuple[list[str], str]:
+def _clean_jpeg(
+    source: Path,
+    tmp_out: Path,
+    *,
+    cancel_event: threading.Event | None = None,
+) -> tuple[list[str], str]:
     data = _read_limited(source)
     # Strip any leading junk before the SOI marker (FF D8).
     soi = data.find(b"\xff\xd8")
@@ -1006,10 +1115,20 @@ def _clean_jpeg(source: Path, tmp_out: Path) -> tuple[list[str], str]:
     method = "lossless"
     if orientation != 1:
         jpegtran = jpegtran_path()
-        try:
-            rotated = _jpegtran_transform(jpegtran, data, orientation) if jpegtran else None
-        except Exception:
-            rotated = None
+        components = _jpeg_component_count(segments)
+        rotated = (
+            _jpegtran_transform(
+                jpegtran,
+                data,
+                orientation,
+                copy_all=(components == 4),
+                cancel_event=cancel_event,
+            )
+            if jpegtran
+            else None
+        )
+        if cancel_event is not None and cancel_event.is_set():
+            raise InterruptedError("Cancelled.")
         if rotated is not None:
             working = rotated
             method = "lossless-rotate"
@@ -1017,7 +1136,7 @@ def _clean_jpeg(source: Path, tmp_out: Path) -> tuple[list[str], str]:
             # No jpegtran (or image is not MCU-aligned): physically rotate through
             # Pillow, then strip the JFIF/APPn headers Pillow adds on save.
             _pillow_clean_to(
-                data if leading_len else source,
+                data,
                 tmp_out,
                 "JPEG",
                 orientation_override=(orientation if exif_orientation == 1 else None),
@@ -1041,7 +1160,7 @@ def _clean_png(source: Path, tmp_out: Path) -> tuple[list[str], str]:
         orientation = png_xmp_orientation(chunks)
     if orientation != 1:
         _pillow_clean_to(
-            source,
+            data,
             tmp_out,
             "PNG",
             orientation_override=(orientation if exif_orientation == 1 else None),
@@ -1050,7 +1169,7 @@ def _clean_png(source: Path, tmp_out: Path) -> tuple[list[str], str]:
     for chunk in chunks:
         if chunk.ctype not in PNG_KEEP_CHUNKS and not (chunk.ctype[0] & 0x20):
             # Unknown critical chunk: re-encode through Pillow instead of dropping it.
-            _pillow_clean_to(source, tmp_out, "PNG")
+            _pillow_clean_to(data, tmp_out, "PNG")
             return names, "reencoded"
     output = bytearray(PNG_SIGNATURE)
     for chunk in chunks:
@@ -1072,7 +1191,7 @@ def _clean_webp(source: Path, tmp_out: Path) -> tuple[list[str], str]:
         orientation = webp_xmp_orientation(chunks)
     if orientation != 1:
         _pillow_clean_to(
-            source,
+            data,
             tmp_out,
             "WEBP",
             orientation_override=(orientation if exif_orientation == 1 else None),
@@ -1105,15 +1224,20 @@ def inspect_image_metadata(path: str | Path) -> list[str]:
     """Return friendly names of embedded metadata blocks found in an image."""
     path = Path(path)
     ext = path.suffix.lower()
-    _check_input_size(path)
-    if ext in RAW_EXTENSIONS:
-        return _raw_metadata_names(path)
     try:
+        _check_input_size(path)
         data = _read_limited(path)
+    except (OSError, ImageCleanError):
+        return [INSPECT_FAILED_LABEL]
+    if ext in RAW_EXTENSIONS:
+        return _raw_metadata_names(path, data=data)
+    try:
         if ext in JPEG_EXTENSIONS:
             soi = data.find(b"\xff\xd8")
-            leading = data[:soi] if soi > 0 else b""
-            jpeg_data = data[soi:] if soi > 0 else data
+            if soi < 0:
+                return [INSPECT_FAILED_LABEL]
+            leading = data[:soi]
+            jpeg_data = data[soi:]
             segments, trailing = parse_jpeg(jpeg_data)
             names = jpeg_metadata_names(segments)
             if leading:
@@ -1133,14 +1257,162 @@ def inspect_image_metadata(path: str | Path) -> list[str]:
             if trailing:
                 names.append("Trailing data after image")
             return names
-        return _pillow_metadata_names(path)
+        return _pillow_metadata_names(path, data=data, ext=ext)
     except Exception:
-        return _pillow_metadata_names(path)
+        return [INSPECT_FAILED_LABEL]
 
 
 # ---------------------------------------------------------------------------
 # Verification
 # ---------------------------------------------------------------------------
+
+
+def _iter_iso_boxes(data: bytes, start: int, end: int):
+    """Yield (type, payload_start, box_end) for exact ISO-BMFF box parsing."""
+    pos = start
+    while pos < end:
+        if end - pos < 8:
+            raise ImageCleanError("Truncated ISO-BMFF box header")
+        size = int.from_bytes(data[pos : pos + 4], "big")
+        typ = data[pos + 4 : pos + 8]
+        header = 8
+        if size == 1:
+            if pos + 16 > end:
+                raise ImageCleanError("Truncated ISO-BMFF large box header")
+            size = int.from_bytes(data[pos + 8 : pos + 16], "big")
+            header = 16
+        elif size == 0:
+            size = end - pos
+        if size < header or pos + size > end:
+            raise ImageCleanError("Invalid or truncated ISO-BMFF box")
+        payload_start = pos + header
+        box_end = pos + size
+        yield typ, payload_start, box_end
+        pos = box_end
+
+
+def _heif_box_issues(data: bytes) -> list[str]:
+    """Fail-closed structural audit for cleaned HEIC/HEIF/AVIF outputs."""
+    issues: list[str] = []
+
+    def label(typ: bytes) -> str:
+        return typ.decode("latin1", "replace")
+
+    def parse_children(start: int, end: int, allowed: set[bytes], path: str, depth: int = 0):
+        if depth > 16:
+            issues.append(f"HEIF box nesting too deep: {path}")
+            return
+        try:
+            for typ, pstart, pend in _iter_iso_boxes(data, start, end):
+                here = f"{path}/{label(typ)}"
+                if typ in (b"uuid", b"XMP_", b"XMP "):
+                    issues.append(f"HEIF metadata box: {here}")
+                    continue
+                if typ not in allowed:
+                    issues.append(f"Unexpected HEIF box: {here}")
+                    continue
+                if typ == b"meta":
+                    audit_meta(pstart, pend, here, depth + 1)
+                elif typ == b"iprp":
+                    parse_children(pstart, pend, {b"ipco", b"ipma"}, here, depth + 1)
+                elif typ == b"ipco":
+                    audit_ipco(pstart, pend, here, depth + 1)
+                elif typ == b"iinf":
+                    audit_iinf(pstart, pend, here, depth + 1)
+                elif typ == b"hdlr":
+                    if pend - pstart > 24 + 32:
+                        issues.append(f"Oversized HEIF hdlr name: {here}")
+        except ImageCleanError as exc:
+            issues.append(f"Malformed HEIF structure at {path}: {exc}")
+
+    def audit_meta(start: int, end: int, path: str, depth: int):
+        if end - start < 4:
+            issues.append(f"Malformed HEIF meta box: {path}")
+            return
+        allowed = {b"hdlr", b"pitm", b"iloc", b"iinf", b"iprp", b"iref", b"idat"}
+        parse_children(start + 4, end, allowed, path, depth)
+
+    def audit_iinf(start: int, end: int, path: str, depth: int):
+        if end - start < 6:
+            issues.append(f"Malformed HEIF iinf box: {path}")
+            return
+        version = data[start]
+        count_size = 2 if version == 0 else 4
+        if end - start < 4 + count_size:
+            issues.append(f"Malformed HEIF iinf box: {path}")
+            return
+        try:
+            for typ, pstart, pend in _iter_iso_boxes(data, start + 4 + count_size, end):
+                here = f"{path}/{label(typ)}"
+                if typ != b"infe":
+                    issues.append(f"Unexpected HEIF iinf child: {here}")
+                    continue
+                if pend - pstart < 12:
+                    issues.append(f"Malformed HEIF infe box: {here}")
+                    continue
+                infe_version = data[pstart]
+                type_offset = 8 if infe_version == 2 else 10 if infe_version == 3 else -1
+                if type_offset < 0 or pend - pstart < type_offset + 4:
+                    issues.append(f"Malformed HEIF infe box: {here}")
+                    continue
+                item_type = data[pstart + type_offset : pstart + type_offset + 4]
+                if item_type in (b"Exif", b"mime", b"uri ", b"uuid"):
+                    issues.append(f"HEIF metadata item remains: {label(item_type)}")
+                elif item_type not in (b"av01", b"hvc1"):
+                    issues.append(f"Unexpected HEIF item type: {label(item_type)}")
+        except ImageCleanError as exc:
+            issues.append(f"Malformed HEIF iinf structure at {path}: {exc}")
+
+    def audit_ipco(start: int, end: int, path: str, depth: int):
+        allowed = {
+            b"ispe", b"pixi", b"av1C", b"hvcC", b"lhvC", b"colr", b"pasp",
+            b"clap", b"ccst", b"btrt", b"pref",
+        }
+        try:
+            for typ, pstart, pend in _iter_iso_boxes(data, start, end):
+                here = f"{path}/{label(typ)}"
+                if typ in (b"irot", b"imir", b"auxC", b"uuid"):
+                    issues.append(f"HEIF metadata/auxiliary property remains: {here}")
+                elif typ not in allowed:
+                    issues.append(f"Unexpected HEIF property: {here}")
+        except ImageCleanError as exc:
+            issues.append(f"Malformed HEIF ipco structure at {path}: {exc}")
+
+    if len(data) < 8:
+        return ["Malformed HEIF/AVIF: file is too small."]
+    try:
+        top_boxes = list(_iter_iso_boxes(data, 0, len(data)))
+    except ImageCleanError as exc:
+        return [f"Malformed HEIF/AVIF structure: {exc}"]
+    saw_ftyp = False
+    saw_meta = False
+    saw_mdat = False
+    for typ, pstart, pend in top_boxes:
+        here = label(typ)
+        if typ == b"ftyp":
+            saw_ftyp = True
+            size = pend - pstart
+            if size < 8 or (size - 8) % 4 != 0:
+                issues.append("Malformed HEIF ftyp brand table")
+        elif typ == b"meta":
+            saw_meta = True
+            audit_meta(pstart, pend, "meta", 0)
+        elif typ == b"mdat":
+            saw_mdat = True
+        elif typ in (b"free", b"skip"):
+            if pend > pstart:
+                issues.append(f"Non-empty HEIF padding box: {here}")
+        elif typ in (b"uuid", b"XMP_", b"XMP "):
+            issues.append(f"HEIF metadata box remains: {here}")
+        else:
+            issues.append(f"Unexpected top-level HEIF box: {here}")
+    if not saw_ftyp:
+        issues.append("HEIF has no ftyp box.")
+    if not saw_meta:
+        issues.append("HEIF has no meta box.")
+    if not saw_mdat:
+        issues.append("HEIF has no mdat box.")
+    return issues
 
 
 def _gif_trailer_end(data: bytes) -> int | None:
@@ -1172,10 +1444,27 @@ def _gif_trailer_end(data: bytes) -> int | None:
         if marker == 0x21:
             if pos + 2 > total:
                 return None
-            pos = skip_sub_blocks(pos + 2)
-            if pos is None:
-                return None
-            continue
+            label = data[pos + 1]
+            if label == 0xF9:  # Graphic Control Extension
+                pos = skip_sub_blocks(pos + 2)
+                if pos is None:
+                    return None
+                continue
+            if label == 0xFF:
+                # Only the standard NETSCAPE2.0 loop application extension is allowed.
+                if pos + 14 > total or data[pos + 2] != 11:
+                    return None
+                if data[pos + 3 : pos + 14] != b"NETSCAPE2.0":
+                    return None
+                loop_pos = pos + 14
+                if loop_pos + 5 > total or data[loop_pos] != 3:
+                    return None
+                if data[loop_pos + 4] != 0:
+                    return None
+                pos = loop_pos + 5
+                continue
+            # Comment (0xFE), plain text, XMP/other application extensions are metadata.
+            return None
         if marker == 0x2C:
             if pos + 10 > total:
                 return None
@@ -1207,23 +1496,23 @@ def verify_image(path: str | Path) -> VerificationReport:
                 issues.append(f"{soi} leading byte(s) before SOI remain")
                 data = data[soi:]
             segments, trailing = parse_jpeg(data)
-            # APPn markers are E0-EF; JPEG_REMOVABLE_MARKERS covers them plus COM.
-            # Only one exact four-component Adobe color marker may remain.
+            # Only structural markers plus at most one canonical four-component
+            # Adobe APP14 color marker are permitted.
             components = _jpeg_component_count(segments)
             canonical = [
                 s
                 for s in segments
-                if s.marker != -1 and s.marker in JPEG_REMOVABLE_MARKERS and _is_canonical_adobe(s, components)
+                if s.marker != -1 and _is_canonical_adobe(s, components)
             ]
             bad = [
                 s
                 for s in segments
                 if s.marker != -1
-                and s.marker in JPEG_REMOVABLE_MARKERS
+                and s.marker not in JPEG_STRUCTURAL_MARKERS
                 and not _is_canonical_adobe(s, components)
             ]
             if bad:
-                issues.append(f"{len(bad)} APP/COM metadata segment(s) remain")
+                issues.append(f"{len(bad)} non-structural/APP/COM metadata segment(s) remain")
             if len(canonical) > 1:
                 issues.append("Multiple Adobe APP14 color markers remain")
             if trailing:
@@ -1232,7 +1521,8 @@ def verify_image(path: str | Path) -> VerificationReport:
                 issues.append("JPEG has no EOI marker")
             checks["app_segments_removed"] = not bad and len(canonical) <= 1
             checks["trailing_bytes_removed"] = not trailing
-            with Image.open(path) as im:
+            with Image.open(io.BytesIO(data)) as im:
+                _check_frame_budget(im)
                 im.load()
                 if len(im.getexif()):
                     issues.append("EXIF tags are still readable")
@@ -1246,9 +1536,10 @@ def verify_image(path: str | Path) -> VerificationReport:
                 issues.append(f"{len(trailing)} trailing byte(s) after IEND remain")
             checks["metadata_chunks_removed"] = not extras
             checks["trailing_bytes_removed"] = not trailing
-            with Image.open(path) as im:
+            with Image.open(io.BytesIO(data)) as im:
                 im.verify()
-            with Image.open(path) as im:
+            with Image.open(io.BytesIO(data)) as im:
+                _check_frame_budget(im)
                 im.load()
                 if len(im.getexif()):
                     issues.append("EXIF tags are still readable")
@@ -1267,13 +1558,15 @@ def verify_image(path: str | Path) -> VerificationReport:
             checks["vp8x_flags_cleared"] = not any(
                 c.fourcc == b"VP8X" and c.payload and (c.payload[0] & WEBP_METADATA_FLAGS) for c in chunks
             )
-            with Image.open(path) as im:
+            with Image.open(io.BytesIO(data)) as im:
+                _check_frame_budget(im)
                 im.load()
                 if len(im.getexif()):
                     issues.append("EXIF tags are still readable")
                 checks["exif_absent"] = not len(im.getexif())
         else:
-            with Image.open(path) as im:
+            with Image.open(io.BytesIO(data)) as im:
+                _check_frame_budget(im)
                 im.load()
                 info = im.info
                 for key, label in (
@@ -1307,40 +1600,34 @@ def verify_image(path: str | Path) -> VerificationReport:
                 forbidden_names = {
                     "MakerNote", "MakerNotes", "ExifTag", "GPSInfo", "XMP", "IPTC",
                     "Photoshop", "Software", "Artist", "Copyright", "ImageDescription", "HostComputer",
+                    "OriginalRawFileName", "OriginalRawFileDigest", "RawImageDigest", "NewRawImageDigest",
+                    "PreviewApplicationName", "PreviewApplicationVersion", "PreviewApplicationDate",
+                    "AsShotProfileName", "ProfileName", "OpcodeList", "OpcodeList1", "OpcodeList2",
+                    "OpcodeList3", "DNGPrivateData", "DNGVersion", "UniqueCameraModel",
+                    "CameraSerialNumber", "CameraOwnerName", "LensSerialNumber", "LensModel", "LensMake",
                 }
-                with tifffile.TiffFile(path) as tif:
+                with tifffile.TiffFile(io.BytesIO(data)) as tif:
                     for page in _iter_tiff_pages(tif.pages):
                         for tag in page.tags.values():
                             if tag.code in TIFF_FORBIDDEN_TAGS or tag.name in forbidden_names:
                                 label = TIFF_FORBIDDEN_TAGS.get(tag.code, tag.name)
                                 issues.append(f"TIFF tag '{label}' remains")
             except ImportError:
-                pass
+                issues.append("Could not structurally audit TIFF: tifffile is unavailable")
             except Exception as exc:
                 issues.append(f"Could not structurally audit TIFF: {exc}")
         elif ext == ".bmp":
-            try:
-                raw = _read_limited(path)
-                declared = int.from_bytes(raw[2:6], "little") if len(raw) >= 6 else 0
-                if 0 < declared < len(raw):
-                    issues.append("BMP trailing bytes remain")
-            except ImageCleanError:
-                raise
-            except OSError:
-                pass
+            declared = int.from_bytes(data[2:6], "little") if len(data) >= 6 else 0
+            if declared != 0 and declared != len(data):
+                issues.append("BMP trailing bytes remain or BMP size is malformed")
         elif ext == ".gif":
-            try:
-                raw = _read_limited(path)
-                trailer = _gif_trailer_end(raw)
-                if trailer is None or trailer != len(raw):
-                    issues.append("GIF trailing bytes remain or GIF structure is malformed")
-            except ImageCleanError:
-                raise
-            except OSError:
-                pass
+            trailer = _gif_trailer_end(data)
+            if trailer is None or trailer != len(data):
+                issues.append("GIF trailing bytes, metadata extensions or malformed structure remain")
         elif ext in (".avif", ".heic", ".heif"):
-            if _has_trailing_data(path):
-                issues.append("Trailing bytes after image remain")
+            heif_issues = _heif_box_issues(data)
+            checks["heif_boxes_clean"] = not heif_issues
+            issues.extend(heif_issues)
         xattr_audit = filesystem_metadata_audit(path)
         checks["xattrs_clean"] = {
             "clean": True,
@@ -1364,7 +1651,10 @@ def _make_temp_in(workdir: Path, suffix: str) -> Path:
     """Create an empty 0600 output file inside a private work directory."""
     tmp_path = workdir / f"output{suffix}"
     fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    os.close(fd)
+    try:
+        os.fchmod(fd, 0o600)
+    finally:
+        os.close(fd)
     return tmp_path
 
 
@@ -1426,25 +1716,31 @@ def clean_image(
     try:
         tmp_path = _make_temp_in(workdir, out_ext)
     except OSError as exc:
-        shutil.rmtree(workdir, ignore_errors=True)
+        cleanup_workdir(workdir)
         result.error = f"Could not create temporary file: {exc}"
         return result
 
+    try:
+        source_mode = stat.S_IMODE(source.stat().st_mode)
+    except OSError:
+        source_mode = None
     dest: Path | None = None
     try:
         if is_raw:
-            removed = _raw_metadata_names(source)
-            _clean_raw_to_jpeg(source, tmp_path)
+            source_bytes = _read_limited(source)
+            removed = _raw_metadata_names(source, data=source_bytes)
+            _clean_raw_to_jpeg(source, tmp_path, data=source_bytes)
             method = "raw-reencoded"
         elif ext in JPEG_EXTENSIONS:
-            removed, method = _clean_jpeg(source, tmp_path)
+            removed, method = _clean_jpeg(source, tmp_path, cancel_event=cancel_event)
         elif ext == ".png":
             removed, method = _clean_png(source, tmp_path)
         elif ext == ".webp":
             removed, method = _clean_webp(source, tmp_path)
         else:
-            removed = _pillow_metadata_names(source)
-            _pillow_clean_to(source, tmp_path, fmt, force_rgba=(fmt == "GIF"))
+            source_bytes = _read_limited(source)
+            removed = _pillow_metadata_names(source, data=source_bytes, ext=ext)
+            _pillow_clean_to(source_bytes, tmp_path, fmt, force_rgba=(fmt == "GIF"))
             method = "reencoded"
         if cancel_event is not None and cancel_event.is_set():
             raise InterruptedError("Cancelled.")
@@ -1474,6 +1770,8 @@ def clean_image(
             "_clean",
             out_ext,
             expected_stat=expected_stat,
+            source_mode=source_mode,
+            cancel_event=cancel_event,
         )
     except InterruptedError:
         result.canceled = True
@@ -1483,14 +1781,19 @@ def clean_image(
         result.error = str(exc) or exc.__class__.__name__
         return result
     finally:
-        shutil.rmtree(workdir, ignore_errors=True)
+        cleanup_workdir(workdir)
 
     result.success = True
     result.output = dest
     result.method = method
     result.removed = removed
     result.verification = report
-    if removed:
+    if INSPECT_FAILED_LABEL in removed:
+        result.message = (
+            "Could not inspect the source metadata before cleaning; "
+            "the output was cleaned and verified."
+        )
+    elif removed:
         result.message = f"Removed {', '.join(removed)}."
     else:
         result.message = "No embedded metadata found; file rewritten clean."

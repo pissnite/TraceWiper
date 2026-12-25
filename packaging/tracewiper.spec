@@ -95,6 +95,13 @@ _DROP_LIB_PREFIXES = (
     "libQt6Quick",
     "libQt6Qml",
     "libQt6VirtualKeyboard",
+    "libQt6WebEngine",
+    "libQt6Pdf",
+    "libQt6Network",
+    "QtWebEngineProcess",
+    "QtWebEngine",
+    "QtPdf",
+    "QtNetwork.abi3.so",
 )
 
 
@@ -141,9 +148,8 @@ def _keep_runtime_binary(entry) -> bool:
     for root in _PORTABLE_ROOTS:
         if src == root or src.startswith(root + os.sep):
             return True
-    if src.startswith(("/usr/", "/lib/", "/lib64/", "/bin/", "/sbin/")):
-        return False
-    return True
+    # Allowlist: only binaries from the pinned portable env/vendor are kept.
+    return False
 
 
 a.binaries = [

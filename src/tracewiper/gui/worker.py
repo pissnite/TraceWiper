@@ -40,9 +40,12 @@ class ProcessWorker(QThread):
 
     def run(self) -> None:  # noqa: D401 - QThread entry point
         results: list[ProcessResult] = []
-        for position, (row, path) in enumerate(self._jobs):
+        for position, job in enumerate(self._jobs):
+            row, path = job[0], job[1]
+            expected = job[2] if len(job) > 2 else None
             if self.cancel_event.is_set():
-                for rest_row, rest_path in self._jobs[position:]:
+                for rest_job in self._jobs[position:]:
+                    rest_row, rest_path = rest_job[0], rest_job[1]
                     canceled = ProcessResult(
                         source=rest_path,
                         kind=detect_kind(rest_path),
@@ -63,6 +66,7 @@ class ProcessWorker(QThread):
                     deep_clean=self._deep_clean,
                     force_transcode=self._force_transcode,
                     cancel_event=self.cancel_event,
+                    expected_stat=expected,
                 )
             except Exception as exc:  # keep the worker alive and report the failure
                 result = ProcessResult(

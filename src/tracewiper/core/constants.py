@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import atexit
 import ctypes
 import errno
 import os
 import shutil
+import signal
 import stat
 import tempfile
+import threading
+import time
 from pathlib import Path
 
 from .models import MediaKind
@@ -130,7 +134,7 @@ def unique_output_path(dest_dir: Path, stem: str, suffix: str, out_suffix: str) 
     dest_dir = Path(dest_dir)
     candidate = dest_dir / f"{stem}{suffix}{out_suffix}"
     counter = 2
-    while candidate.exists():
+    while os.path.lexists(candidate):
         candidate = dest_dir / f"{stem}{suffix}_{counter}{out_suffix}"
         counter += 1
     return candidate
@@ -148,18 +152,101 @@ def _current_umask() -> int:
     return 0o022
 
 
+_ACTIVE_WORKDIRS: set[Path] = set()
+_ACTIVE_WORKDIRS_LOCK = threading.Lock()
+
+
+def _cleanup_active_workdirs() -> None:
+    with _ACTIVE_WORKDIRS_LOCK:
+        workdirs = list(_ACTIVE_WORKDIRS)
+        _ACTIVE_WORKDIRS.clear()
+    for workdir in workdirs:
+        shutil.rmtree(workdir, ignore_errors=True)
+
+
+atexit.register(_cleanup_active_workdirs)
+
+
+def _sigterm_handler(signum: int, _frame: object) -> None:
+    _cleanup_active_workdirs()
+    try:
+        signal.signal(signum, signal.SIG_DFL)
+        os.kill(os.getpid(), signum)
+    except OSError:
+        pass
+
+
+try:
+    if threading.current_thread() is threading.main_thread():
+        signal.signal(signal.SIGTERM, _sigterm_handler)
+except (ValueError, OSError):  # pragma: no cover - non-main thread or restricted env
+    pass
+
+STALE_WORKDIR_AGE_SECONDS = 3600
+
+
+def sweep_stale_workdirs(dest_dir: Path) -> None:
+    """Remove old crash-leftover .tracewiper-* workdirs/stage files."""
+    dest_dir = Path(dest_dir)
+    try:
+        entries = list(dest_dir.iterdir())
+    except OSError:
+        return
+    with _ACTIVE_WORKDIRS_LOCK:
+        active = set(_ACTIVE_WORKDIRS)
+    now = time.time()
+    for entry in entries:
+        name = entry.name
+        if not (name.startswith(".tracewiper-") or name.startswith(".tracewiper-stage-")):
+            continue
+        if entry in active:
+            continue
+        try:
+            st = entry.lstat()
+        except OSError:
+            continue
+        if now - st.st_mtime < STALE_WORKDIR_AGE_SECONDS:
+            continue
+        try:
+            if stat.S_ISLNK(st.st_mode) or stat.S_ISREG(st.st_mode):
+                entry.unlink()
+            elif stat.S_ISDIR(st.st_mode):
+                shutil.rmtree(entry, ignore_errors=True)
+        except OSError:
+            pass
+
+
+def cleanup_workdir(workdir: Path) -> None:
+    """Remove a workdir and stop tracking it for atexit cleanup."""
+    with _ACTIVE_WORKDIRS_LOCK:
+        _ACTIVE_WORKDIRS.discard(Path(workdir))
+    shutil.rmtree(workdir, ignore_errors=True)
+
+
 def create_private_workdir(dest_dir: Path) -> Path:
     """Create a 0700 temporary work directory inside ``dest_dir``.
 
-    All intermediate files live in this private directory, which closes the
-    simple mkstemp-close-then-reopen pathname race in shared destination
-    directories. The caller must remove it in a finally block.
+    Group/world-writable destination directories without the sticky bit are
+    refused because a local attacker could rename the workdir entry away.
     """
+    dest_dir = Path(dest_dir)
+    try:
+        dest_stat = os.stat(dest_dir)
+    except OSError as exc:
+        raise OSError(f"Could not inspect output folder: {exc}") from exc
+    if (dest_stat.st_mode & 0o022) and not (dest_stat.st_mode & stat.S_ISVTX):
+        raise OSError(
+            "Refusing to write to a group/world-writable output folder without a sticky bit. "
+            "Choose a private output folder."
+        )
+    sweep_stale_workdirs(dest_dir)
     workdir = Path(tempfile.mkdtemp(prefix=".tracewiper-", dir=str(dest_dir)))
     try:
         os.chmod(workdir, 0o700)
     except OSError:
         pass
+    with _ACTIVE_WORKDIRS_LOCK:
+        _ACTIVE_WORKDIRS.add(workdir)
     return workdir
 
 
@@ -189,6 +276,14 @@ def _rename_noreplace(src: Path, dest: Path) -> None:
         raise OSError(err, os.strerror(err), os.fspath(dest))
 
 
+def _published_mode(source_mode: int | None) -> int:
+    umask = _current_umask()
+    if source_mode is None:
+        return 0o600
+    mode = stat.S_IMODE(source_mode) & 0o666 & ~umask
+    return mode or 0o600
+
+
 def publish_output(
     tmp_path: Path,
     dest_dir: Path,
@@ -197,16 +292,16 @@ def publish_output(
     out_ext: str,
     *,
     expected_stat: os.stat_result | None = None,
+    source_mode: int | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> Path:
-    """Publish a verified temp file under a fresh, non-clobbering name.
+    """Publish a verified temp file atomically under a fresh name.
 
-    The temp file stays 0600 during processing/verification and only gets normal
-    umask-based permissions at publish time. The source inode is validated before
-    publication. Hard links provide atomic no-clobber publishing; filesystems
-    without hard links stage a copy in the destination filesystem and publish it
-    with atomic renameat2(RENAME_NOREPLACE). A final exclusive-create copy is used
-    only if the filesystem supports neither hard links nor RENAME_NOREPLACE; that
-    last-resort path is not atomic and is documented in SECURITY.md.
+    Output permissions are never more permissive than the source file or the
+    process umask (falling back to 0600). Hard links provide atomic no-clobber
+    publishing; filesystems without hard links stage a copy and publish with
+    atomic renameat2(RENAME_NOREPLACE). Filesystems supporting neither fail
+    closed instead of risk publishing a partial file.
     """
     tmp_path = Path(tmp_path)
     dest_dir = Path(dest_dir)
@@ -218,52 +313,65 @@ def publish_output(
         expected_stat.st_ino,
     ):
         raise OSError("Temporary output was replaced before publication.")
-    mode = 0o666 & ~_current_umask()
+    mode = _published_mode(source_mode)
     try:
         os.chmod(tmp_path, mode)
     except OSError:
         pass
-    while True:
+
+    def verify_published(dest_path: Path) -> None:
+        from .tools import filesystem_metadata_audit
+
+        audit = filesystem_metadata_audit(dest_path)
+        if audit.status != "clean":
+            try:
+                dest_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            detail = "; ".join(audit.issues) if audit.issues else audit.status
+            raise OSError(f"Published output failed xattr verification: {detail}")
+
+    for _attempt in range(64):
+        if cancel_event is not None and cancel_event.is_set():
+            raise InterruptedError("Cancelled.")
         dest = unique_output_path(dest_dir, stem, suffix, out_ext)
         try:
             os.link(tmp_path, dest)
         except FileExistsError:
-            continue  # another process took the name; pick the next one
+            continue
         except OSError:
-            # FAT/exFAT/network filesystems may not support hard links. Stage a
-            # private copy in the destination directory and atomically publish it.
+            # Filesystems without hard links: stage a private copy in the
+            # destination directory and atomically publish it with renameat2.
             stage_fd, stage_name = tempfile.mkstemp(prefix=".tracewiper-stage-", dir=str(dest_dir))
             stage = Path(stage_name)
             try:
+                try:
+                    os.fchmod(stage_fd, mode)
+                except OSError:
+                    pass
                 with open(tmp_path, "rb") as source, os.fdopen(stage_fd, "wb") as target:
                     shutil.copyfileobj(source, target, length=1024 * 1024)
-                # Detect source replacement during the copy.
                 after = os.lstat(tmp_path)
                 if (after.st_dev, after.st_ino) != (src_stat.st_dev, src_stat.st_ino):
                     raise OSError("Temporary output was replaced during publication.")
-                os.chmod(stage, mode)
                 try:
                     _rename_noreplace(stage, dest)
                 except FileExistsError:
                     continue
                 except OSError as exc:
-                    if exc.errno not in (errno.ENOSYS, errno.EINVAL, errno.EOPNOTSUPP):
-                        raise
-                    # Rare filesystems with neither hard links nor renameat2.
-                    # Keep the documented, exclusive-create last resort.
-                    try:
-                        fd = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
-                    except FileExistsError:
-                        continue
-                    try:
-                        with open(stage, "rb") as source, os.fdopen(fd, "wb") as target:
-                            shutil.copyfileobj(source, target, length=1024 * 1024)
-                    except Exception:
-                        dest.unlink(missing_ok=True)
-                        raise
+                    if exc.errno in (errno.ENOSYS, errno.EINVAL, errno.EOPNOTSUPP):
+                        raise OSError(
+                            "Filesystem does not support atomic no-clobber publication."
+                        ) from exc
+                    raise
             finally:
                 stage.unlink(missing_ok=True)
+            verify_published(dest)
             tmp_path.unlink(missing_ok=True)
             return dest
+        # Hard link shares the verified inode, but re-audit xattrs anyway in
+        # case the destination filesystem attaches default attributes.
+        verify_published(dest)
         tmp_path.unlink(missing_ok=True)
         return dest
+    raise OSError("Could not find a free output filename after 64 attempts.")

@@ -3,20 +3,29 @@
 from __future__ import annotations
 
 import os
+import re
 import select
-import shutil
 import signal
+import stat
 import subprocess
 import threading
 import time
 from pathlib import Path
 from typing import Any
 
-from .constants import MP4_FAMILY_EXTENSIONS, create_private_workdir, publish_output
+from .constants import (
+    MP4_FAMILY_EXTENSIONS,
+    cleanup_workdir,
+    create_private_workdir,
+    publish_output,
+)
 from .models import Action, MediaKind, ProcessResult, VerificationReport
 from .tools import (
     ToolError,
+    _child_env,
+    env_value,
     ffmpeg_path,
+    file_input_options,
     filesystem_metadata_audit,
     run_ffmpeg,
     run_ffprobe_json,
@@ -31,6 +40,29 @@ from .tools import (
 MP4_SAFE_VIDEO = {"h264", "hevc"}
 MP4_SAFE_AUDIO: set[str] = set()
 HDR_TRANSFERS = {"smpte2084", "arib-std-b67"}
+MAX_AUDIO_STREAMS = 8
+ALLOWED_INPUT_FORMATS = {
+    "mov", "mp4", "m4a", "3gp", "3g2", "mj2",
+    "matroska", "webm", "avi", "flv", "asf",
+    "mpeg", "mpegts", "mpegvideo", "vob", "ogg", "mxf",
+}
+
+
+def _env_mb(name: str, default_mb: int, *, max_mb: int) -> int:
+    raw = env_value(name)
+    if raw is None:
+        return default_mb * 1024 * 1024
+    try:
+        value = int(float(raw))
+    except (ValueError, TypeError):
+        return default_mb * 1024 * 1024
+    if not (1 <= value <= max_mb):
+        return default_mb * 1024 * 1024
+    return value * 1024 * 1024
+
+
+MAX_VIDEO_INPUT_BYTES = _env_mb("TRACEWIPER_MAX_VIDEO_INPUT_MB", 16384, max_mb=65536)
+MAX_VIDEO_OUTPUT_BYTES = _env_mb("TRACEWIPER_MAX_VIDEO_OUTPUT_MB", 32768, max_mb=65536)
 
 ALLOWED_FORMAT_TAGS = {"major_brand", "minor_version", "compatible_brands"}
 GENERIC_HANDLER_NAMES = {
@@ -38,6 +70,8 @@ GENERIC_HANDLER_NAMES = {
     "soundhandler",
     "core media video",
     "core media audio",
+    "core media data handler",
+    "datahandler",
     "iso media file produced by google inc.",
     "video handler",
     "sound handler",
@@ -162,8 +196,48 @@ def _inspect_from_probe(probe: dict[str, Any]) -> list[str]:
     return names
 
 
+def _validate_probe(probe: dict[str, Any]) -> None:
+    fmt = probe.get("format", {})
+    format_name = str(fmt.get("format_name", ""))
+    names = {part.strip() for part in format_name.split(",") if part.strip()}
+    if not names or any(name not in ALLOWED_INPUT_FORMATS for name in names):
+        raise VideoCleanError(
+            f"Unsupported or unsafe input container format: {format_name or 'unknown'}"
+        )
+    audio_count = len(_audio_streams(probe))
+    if audio_count > MAX_AUDIO_STREAMS:
+        raise VideoCleanError(
+            f"Too many audio streams ({audio_count}; limit: {MAX_AUDIO_STREAMS})."
+        )
+
+
+def _check_video_input_size(path: Path) -> None:
+    try:
+        size = path.stat().st_size
+    except OSError:
+        return
+    if size > MAX_VIDEO_INPUT_BYTES:
+        raise VideoCleanError(
+            f"Video is too large (limit: {MAX_VIDEO_INPUT_BYTES // (1024 * 1024)} MB input)."
+        )
+
+
+def _output_budget_for(source: Path) -> int:
+    try:
+        source_size = source.stat().st_size
+    except OSError:
+        source_size = 0
+    return min(MAX_VIDEO_OUTPUT_BYTES, max(256 * 1024 * 1024, source_size * 8 + 64 * 1024 * 1024))
+
+
+def _ffmpeg_input(path: str | Path) -> str:
+    return os.fspath(Path(path).expanduser().resolve())
+
+
 def inspect_video_metadata(path: str | Path) -> list[str]:
-    return _inspect_from_probe(run_ffprobe_json(path))
+    probe = run_ffprobe_json(path)
+    _validate_probe(probe)
+    return _inspect_from_probe(probe)
 
 
 # ---------------------------------------------------------------------------
@@ -173,6 +247,8 @@ def inspect_video_metadata(path: str | Path) -> list[str]:
 
 def _kill_group(proc: subprocess.Popen) -> None:
     for sig in (signal.SIGTERM, signal.SIGKILL):
+        if proc.returncode is not None:
+            return
         try:
             os.killpg(proc.pid, sig)
         except OSError:
@@ -187,15 +263,19 @@ def _kill_group(proc: subprocess.Popen) -> None:
             continue
 
 
+H264_ALLOWED_NAL_TYPES = set(range(1, 6)) | {7, 8, 9}
+HEVC_ALLOWED_NAL_TYPES = set(range(0, 36))
+
+
 def _scan_annexb_stream(
     cmd: list[str],
     codec: str,
     timeout: float = 300.0,
     cancel_event: threading.Event | None = None,
 ) -> bool | None:
-    """Return True if SEI NAL units are present, False if none, None on failure.
+    """Return True if SEI/filler/unsupported NAL units are present, False if none.
 
-    Uses C-level bytes.find() over chunks instead of a per-byte Python loop.
+    Only VCL, SPS, PPS, VPS and AUD NAL types are considered structural.
     """
     try:
         proc = subprocess.Popen(
@@ -204,6 +284,7 @@ def _scan_annexb_stream(
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
             start_new_session=True,
+            env=_child_env(),
         )
     except OSError:
         return None
@@ -243,10 +324,10 @@ def _scan_annexb_stream(
                     break
                 byte = buf[header_idx]
                 if codec == "h264":
-                    is_sei = (byte & 0x1F) == 6
+                    is_metadata_nal = (byte & 0x1F) not in H264_ALLOWED_NAL_TYPES
                 else:
-                    is_sei = ((byte >> 1) & 0x3F) in (39, 40)
-                if is_sei:
+                    is_metadata_nal = ((byte >> 1) & 0x3F) not in HEVC_ALLOWED_NAL_TYPES
+                if is_metadata_nal:
                     found = True
                     break
                 pos = header_idx + 1
@@ -285,8 +366,13 @@ def stream_has_sei(
         "-v",
         "error",
         "-nostdin",
+        "-max_alloc",
+        "268435456",
+        "-protocol_whitelist",
+        "file,crypto,data",
+        *file_input_options(path),
         "-i",
-        os.fspath(path),
+        _ffmpeg_input(path),
         "-map",
         "0:v:0",
         "-c",
@@ -322,38 +408,49 @@ def _box_size_type(header: bytes) -> tuple[int, bytes, int] | None:
 
 
 _MP4_CONTAINERS = {
-    b"moov",
-    b"trak",
-    b"mdia",
-    b"minf",
-    b"stbl",
-    b"edts",
-    b"dinf",
-    b"mvex",
-    b"moof",
-    b"traf",
-    b"mfra",
+    b"moov", b"trak", b"mdia", b"minf", b"stbl", b"edts", b"dinf",
+    b"mvex", b"moof", b"traf", b"mfra",
 }
 _MP4_STRUCTURAL_CHILDREN = {
-    b"mvhd", b"tkhd", b"mdhd", b"hdlr", b"vmhd", b"smhd", b"nmhd", b"gmhd",
-    b"gmin", b"text", b"tmcd", b"dref", b"url ", b"urn ", b"stsd", b"stts",
+    b"mvhd", b"tkhd", b"mdhd", b"vmhd", b"smhd", b"nmhd", b"gmhd",
+    b"gmin", b"text", b"tmcd", b"dref", b"url ", b"urn ", b"stts",
     b"ctts", b"cslg", b"stsc", b"stsz", b"stz2", b"stco", b"co64", b"stss",
     b"stsh", b"padb", b"sdtp", b"sbgp", b"sgpd", b"subs", b"saiz", b"saio",
     b"stps", b"elst", b"mehd", b"trex", b"trep", b"mfhd", b"tfhd", b"tfdt",
     b"trun", b"senc", b"tfra", b"mfro", b"tref", b"iods", b"ctab", b"clef",
     b"prof", b"enof", b"load", b"imap", b"wide",
 }
-_MP4_TOP_LEVEL_STRUCTURAL = {
-    b"ftyp",
-    b"mdat",
-    b"sidx",
-    b"styp",
+_MP4_TOP_LEVEL_STRUCTURAL = {b"ftyp", b"mdat", b"sidx", b"styp"}
+_VISUAL_SAMPLE_ENTRIES = {
+    b"avc1", b"avc3", b"hvc1", b"hev1", b"av01", b"vp08", b"vp09",
+    b"mp4v", b"mjpg", b"encv",
 }
-_MP4_TOP_LEVEL_BOXES = (
-    _MP4_TOP_LEVEL_STRUCTURAL
-    | _MP4_CONTAINERS
-    | {b"free", b"skip", b"wide", b"meta", b"udta"}
-)
+_AUDIO_SAMPLE_ENTRIES = {
+    b"mp4a", b"ac-3", b"ec-3", b"Opus", b"fLaC", b"alac", b"mp3 ",
+    b"sowt", b"twos", b"lpcm", b"ulaw", b"alaw", b"wave",
+}
+_MP4_SAMPLE_CHILDREN = {
+    b"avcC", b"hvcC", b"vvcC", b"av1C", b"colr", b"pasp", b"clap",
+    b"fiel", b"ccst", b"btrt", b"esds", b"chan", b"alac", b"dfLa",
+    b"dOps", b"dac3", b"dec3", b"enda", b"srat", b"saio", b"saiz",
+    b"sinf", b"frma", b"schm", b"schi", b"tenc", b"tapt", b"clef",
+    b"prof", b"enof", b"wave", b"pasp", b"amve", b"mp4a",
+}
+
+
+def _audit_state_tick(state: dict[str, Any], issues: list[str]) -> bool:
+    cancel = state.get("cancel")
+    if cancel is not None and cancel.is_set():
+        issues.append("MP4 box audit cancelled.")
+        return False
+    if time.monotonic() > state["deadline"]:
+        issues.append("MP4 box audit timed out.")
+        return False
+    state["boxes"] += 1
+    if state["boxes"] > state["max_boxes"]:
+        issues.append("MP4 box audit box-count limit exceeded.")
+        return False
+    return True
 
 
 def _read_box_payload(
@@ -376,13 +473,159 @@ def _read_box_payload(
     return payload
 
 
-def _audit_mp4_meta(data: bytes, start: int, end: int, path: str, issues: list[str]) -> None:
-    """Audit a FullBox ``meta``: only hdlr plus an empty ilst/free shell is allowed."""
+def _audit_ftyp_payload(payload: bytes, label: str, issues: list[str]) -> None:
+    if len(payload) < 8 or (len(payload) - 8) % 4 != 0:
+        issues.append(f"Malformed MP4 {label} brand table.")
+        return
+    brands = [payload[:4]] + [payload[i : i + 4] for i in range(8, len(payload), 4)]
+    for brand in brands:
+        if any(b < 0x20 or b > 0x7E for b in brand):
+            issues.append(f"Malformed MP4 {label} brand value.")
+            return
+
+
+def _audit_hdlr(data: bytes, start: int, end: int, path: str, issues: list[str], state: dict[str, Any]) -> None:
+    if end - start > 24 + 32:
+        issues.append(f"Oversized MP4 hdlr box: {path}")
+    raw = data[start + 24 : end] if end - start > 24 else b""
+    if raw and 1 <= raw[0] <= len(raw) - 1:
+        pascal_len = raw[0]
+        remainder = raw[1 + pascal_len :].strip(b"\x00")
+        if not remainder:
+            raw = raw[1 : 1 + pascal_len]  # QuickTime Pascal-style handler name
+    name = raw.split(b"\x00", 1)[0].strip()
+    if not name:
+        return
+    try:
+        text = name.decode("ascii")
+    except UnicodeDecodeError:
+        issues.append(f"Non-ASCII MP4 handler name: {path}")
+        return
+    if text.lower() not in GENERIC_HANDLER_NAMES and text.lower() not in {"mdir", "core media metadata"}:
+        issues.append(f"Non-generic MP4 handler name: {path}")
+
+
+def _audit_sample_children(
+    data: bytes, start: int, end: int, path: str, issues: list[str], state: dict[str, Any], depth: int
+) -> None:
+    if depth > 32:
+        issues.append(f"MP4 sample-entry nesting too deep: {path}")
+        return
+    pos = start
+    while pos < end:
+        if not _audit_state_tick(state, issues):
+            return
+        if end - pos < 8:
+            if not any(data[pos:end]):
+                return  # all-zero padding inside sample entry
+            issues.append(f"Malformed/truncated MP4 sample-entry child box in {path}")
+            return
+        if not any(data[pos : pos + 4]):
+            # Trailing all-zero QuickTime padding (no payload).
+            if not any(data[pos:end]):
+                return
+        if end - pos < 8:
+            issues.append(f"Malformed/truncated MP4 sample-entry child box in {path}")
+            return
+        parsed = _box_size_type(data[pos : pos + 16])
+        if parsed is None:
+            issues.append(f"Malformed MP4 sample-entry box in {path}")
+            return
+        size, typ, header = parsed
+        if size == -1:
+            size = end - pos
+        if size < header or pos + size > end:
+            issues.append(f"Malformed/truncated MP4 sample-entry child box in {path}")
+            return
+        here = f"{path}/{typ.decode('latin1', 'replace')}"
+        if typ == b"\x00\x00\x00\x00" and size == header:
+            pos += size
+            continue  # 8-byte null padding atom inside a QuickTime wave box
+        if typ in (b"uuid", b"XMP_", b"XMP ", b"keys"):
+            issues.append(f"MP4 sample-entry metadata box: {here}")
+        elif typ in (b"meta",):
+            _audit_mp4_meta(data, pos + header, pos + size, here, issues, state, depth + 1)
+        elif typ == b"wave":
+            _audit_sample_children(data, pos + header, pos + size, here, issues, state, depth + 1)
+        elif typ[:1] == b"\xa9":
+            issues.append(f"QuickTime metadata atom: {here}")
+        elif typ in _MP4_SAMPLE_CHILDREN:
+            pass
+        else:
+            issues.append(f"Unexpected MP4 sample-entry child box: {here}")
+        pos += size
+
+
+def _audit_stsd(
+    data: bytes, start: int, end: int, path: str, issues: list[str], state: dict[str, Any], depth: int
+) -> None:
+    if end - start < 8:
+        issues.append(f"Malformed MP4 stsd box: {path}")
+        return
+    entry_count = int.from_bytes(data[start + 4 : start + 8], "big")
+    if entry_count > 4096:
+        issues.append(f"MP4 stsd entry-count limit exceeded: {path}")
+        return
+    pos = start + 8
+    for _ in range(entry_count):
+        if not _audit_state_tick(state, issues):
+            return
+        if end - pos < 8:
+            issues.append(f"Malformed/truncated MP4 sample entry in {path}")
+            return
+        parsed = _box_size_type(data[pos : pos + 16])
+        if parsed is None:
+            issues.append(f"Malformed MP4 sample entry in {path}")
+            return
+        size, typ, header = parsed
+        if size == -1:
+            size = end - pos
+        if size < header or pos + size > end:
+            issues.append(f"Malformed/truncated MP4 sample entry in {path}")
+            return
+        here = f"{path}/{typ.decode('latin1', 'replace')}"
+        if typ in _VISUAL_SAMPLE_ENTRIES:
+            if size < 86:
+                issues.append(f"Malformed MP4 visual sample entry: {here}")
+            else:
+                if any(data[pos + 50 : pos + 82]):
+                    issues.append(f"MP4 compressor name remains: {here}")
+                _audit_sample_children(data, pos + 86, pos + size, here, issues, state, depth + 1)
+        elif typ in _AUDIO_SAMPLE_ENTRIES:
+            version = int.from_bytes(data[pos + 16 : pos + 18], "big") if size >= 18 else 0
+            child_offset = 36 + (16 if version == 1 else 36 if version == 2 else 0)
+            if size < child_offset:
+                issues.append(f"Malformed MP4 audio sample entry: {here}")
+            else:
+                _audit_sample_children(data, pos + child_offset, pos + size, here, issues, state, depth + 1)
+        else:
+            issues.append(f"Unexpected MP4 sample entry: {here}")
+        pos += size
+    if pos != end:
+        issues.append(f"Malformed MP4 stsd trailing bytes: {path}")
+
+
+def _audit_mp4_meta(
+    data: bytes, start: int, end: int, path: str, issues: list[str], state: dict[str, Any], depth: int = 0
+) -> None:
+    """Audit ``meta``: allow hdlr plus an empty ilst/free shell; detect QT vs ISO."""
+    if depth > 32:
+        issues.append(f"MP4 meta nesting too deep: {path}")
+        return
     if end - start < 4:
         issues.append(f"Malformed MP4 meta box: {path}")
         return
-    pos = start + 4  # skip version/flags
+    # QuickTime meta atoms begin directly with a child box; ISO FullBox meta
+    # begins with 4 bytes of version/flags before the first child.
+    quicktime = False
+    if end - start >= 8:
+        first = _box_size_type(data[start : start + 16])
+        if first is not None and first[1] in (b"hdlr", b"ilst", b"keys", b"free", b"skip"):
+            quicktime = True
+    pos = start if quicktime else start + 4
     while pos < end:
+        if not _audit_state_tick(state, issues):
+            return
         if end - pos < 8:
             issues.append(f"Malformed/truncated MP4 meta child box: {path}")
             return
@@ -398,22 +641,31 @@ def _audit_mp4_meta(data: bytes, start: int, end: int, path: str, issues: list[s
             return
         here = f"{path}/{typ.decode('latin1', 'replace')}"
         if typ == b"hdlr":
-            pass
+            _audit_hdlr(data, pos + header, pos + size, here, issues, state)
         elif typ in (b"free", b"skip"):
             if size > header:
                 issues.append(f"Non-empty MP4 padding box: {here}")
         elif typ == b"ilst":
             if size > header:
                 issues.append(f"Non-empty MP4 metadata list: {here}")
+        elif typ == b"meta":
+            _audit_mp4_meta(data, pos + header, pos + size, here, issues, state, depth + 1)
         else:
             issues.append(f"Unexpected MP4 meta box: {here}")
         pos += size
 
 
-def _audit_mp4_udta(data: bytes, start: int, end: int, path: str, issues: list[str]) -> None:
+def _audit_mp4_udta(
+    data: bytes, start: int, end: int, path: str, issues: list[str], state: dict[str, Any], depth: int = 0
+) -> None:
     """Audit QuickTime ``udta``: allow only an empty meta shell or free padding."""
+    if depth > 32:
+        issues.append(f"MP4 udta nesting too deep: {path}")
+        return
     pos = start
     while pos < end:
+        if not _audit_state_tick(state, issues):
+            return
         if end - pos < 8:
             issues.append(f"Malformed/truncated QuickTime udta child box: {path}")
             return
@@ -429,7 +681,7 @@ def _audit_mp4_udta(data: bytes, start: int, end: int, path: str, issues: list[s
             return
         here = f"{path}/{typ.decode('latin1', 'replace')}"
         if typ == b"meta":
-            _audit_mp4_meta(data, pos + header, pos + size, here, issues)
+            _audit_mp4_meta(data, pos + header, pos + size, here, issues, state, depth + 1)
         elif typ in (b"free", b"skip"):
             if size > header:
                 issues.append(f"Non-empty QuickTime padding box: {here}")
@@ -438,9 +690,16 @@ def _audit_mp4_udta(data: bytes, start: int, end: int, path: str, issues: list[s
         pos += size
 
 
-def _audit_mp4_tree(data: bytes, start: int, end: int, path: str, issues: list[str]) -> None:
+def _audit_mp4_tree(
+    data: bytes, start: int, end: int, path: str, issues: list[str], state: dict[str, Any], depth: int = 0
+) -> None:
+    if depth > 32:
+        issues.append(f"MP4 box nesting too deep: {path}")
+        return
     pos = start
     while pos < end:
+        if not _audit_state_tick(state, issues):
+            return
         if end - pos < 8:
             issues.append(f"Malformed/truncated MP4 child box in {path}")
             return
@@ -472,11 +731,15 @@ def _audit_mp4_tree(data: bytes, start: int, end: int, path: str, issues: list[s
         elif typ[:1] == b"\xa9":
             issues.append(f"QuickTime metadata atom: {here}")
         elif typ == b"meta":
-            _audit_mp4_meta(data, payload_start, payload_end, here, issues)
+            _audit_mp4_meta(data, payload_start, payload_end, here, issues, state, depth + 1)
         elif typ == b"udta":
-            _audit_mp4_udta(data, payload_start, payload_end, here, issues)
+            _audit_mp4_udta(data, payload_start, payload_end, here, issues, state, depth + 1)
+        elif typ == b"hdlr":
+            _audit_hdlr(data, payload_start, payload_end, here, issues, state)
+        elif typ == b"stsd":
+            _audit_stsd(data, payload_start, payload_end, here, issues, state, depth + 1)
         elif typ in _MP4_CONTAINERS:
-            _audit_mp4_tree(data, payload_start, payload_end, here, issues)
+            _audit_mp4_tree(data, payload_start, payload_end, here, issues, state, depth + 1)
         elif typ in _MP4_STRUCTURAL_CHILDREN:
             pass
         else:
@@ -484,16 +747,25 @@ def _audit_mp4_tree(data: bytes, start: int, end: int, path: str, issues: list[s
         pos += size
 
 
-def _mp4_metadata_box_issues(path: Path) -> list[str]:
+def _mp4_metadata_box_issues(
+    path: Path,
+    *,
+    cancel_event: threading.Event | None = None,
+    deadline_seconds: float = 30.0,
+) -> list[str]:
     """Audit ISO-BMFF boxes directly, beyond what ffprobe exposes.
 
-    This audit fails closed: malformed/truncated boxes, unreadable data,
-    size-limited skipped sections and unknown top-level/child boxes are all
-    reported as issues. FFmpeg's MP4 muxer leaves an empty
-    ``udta/meta/hdlr + empty ilst`` shell; that shell contains no entries and
-    is allowed. Top-level ``moof`` fragments are parsed and audited recursively.
+    Fails closed on malformed/truncated/unknown boxes, unreadable data,
+    size-limited sections, non-empty padding, sample-entry compressor names
+    and nested metadata, with deadline/cancellation/depth/box-count bounds.
     """
     issues: list[str] = []
+    state: dict[str, Any] = {
+        "cancel": cancel_event,
+        "deadline": time.monotonic() + deadline_seconds,
+        "boxes": 0,
+        "max_boxes": 200000,
+    }
     try:
         file_size = path.stat().st_size
         if file_size < 8:
@@ -503,6 +775,8 @@ def _mp4_metadata_box_issues(path: Path) -> list[str]:
             saw_moov = False
             saw_media = False
             while pos < file_size:
+                if not _audit_state_tick(state, issues):
+                    break
                 if file_size - pos < 8:
                     issues.append("Malformed MP4: truncated top-level box header.")
                     break
@@ -528,44 +802,62 @@ def _mp4_metadata_box_issues(path: Path) -> list[str]:
                         handle, pos + length, payload_len, "moov", issues, limit=256 * 1024 * 1024
                     )
                     if payload is not None:
-                        _audit_mp4_tree(payload, 0, len(payload), "moov", issues)
+                        _audit_mp4_tree(payload, 0, len(payload), "moov", issues, state)
                 elif typ == b"moof":
                     saw_media = True
                     payload = _read_box_payload(
                         handle, pos + length, payload_len, "moof", issues, limit=256 * 1024 * 1024
                     )
                     if payload is not None:
-                        _audit_mp4_tree(payload, 0, len(payload), "moof", issues)
+                        _audit_mp4_tree(payload, 0, len(payload), "moof", issues, state)
                 elif typ == b"mfra":
                     payload = _read_box_payload(
                         handle, pos + length, payload_len, "mfra", issues, limit=64 * 1024 * 1024
                     )
                     if payload is not None:
-                        _audit_mp4_tree(payload, 0, len(payload), "mfra", issues)
+                        _audit_mp4_tree(payload, 0, len(payload), "mfra", issues, state)
                 elif typ == b"mdat":
                     saw_media = True
+                elif typ in (b"ftyp", b"styp"):
+                    payload = _read_box_payload(
+                        handle, pos + length, payload_len, label, issues, limit=1024 * 1024
+                    )
+                    if payload is not None:
+                        _audit_ftyp_payload(payload, label, issues)
+                elif typ == b"sidx":
+                    if payload_len < 22:
+                        issues.append("Malformed MP4 sidx box.")
                 elif typ == b"udta":
                     payload = _read_box_payload(
                         handle, pos + length, payload_len, "udta", issues, limit=64 * 1024 * 1024
                     )
                     if payload is not None:
-                        _audit_mp4_udta(payload, 0, len(payload), "udta", issues)
+                        _audit_mp4_udta(payload, 0, len(payload), "udta", issues, state)
                 elif typ == b"meta":
                     payload = _read_box_payload(
                         handle, pos + length, payload_len, "meta", issues, limit=64 * 1024 * 1024
                     )
                     if payload is not None:
-                        _audit_mp4_meta(payload, 0, len(payload), "meta", issues)
+                        _audit_mp4_meta(payload, 0, len(payload), "meta", issues, state)
                 elif typ in (b"uuid", b"XMP_", b"XMP "):
                     issues.append(f"Top-level MP4 metadata box: {label}")
                 elif typ in (b"free", b"skip", b"wide"):
                     if payload_len > 0:
                         issues.append(f"Non-empty top-level MP4 padding box: {label}")
-                elif typ in _MP4_TOP_LEVEL_BOXES:
+                elif typ in _MP4_TOP_LEVEL_STRUCTURAL:
                     pass
+                elif typ in _MP4_CONTAINERS:
+                    issues.append(f"Unexpected top-level MP4 container box: {label}")
+                    payload = _read_box_payload(
+                        handle, pos + length, payload_len, label, issues, limit=16 * 1024 * 1024
+                    )
+                    if payload is not None:
+                        _audit_mp4_tree(payload, 0, len(payload), label, issues, state)
                 else:
                     issues.append(f"Unexpected top-level MP4 box: {label}")
                 pos += size
+            if pos != file_size and not any("Malformed" in i or "truncated" in i or "limit" in i for i in issues):
+                issues.append("Malformed MP4: unparsed trailing bytes.")
             if not saw_moov:
                 issues.append("MP4 has no moov box.")
             if not saw_media:
@@ -594,6 +886,7 @@ def verify_video(
         if cancel_event is not None and cancel_event.is_set():
             raise InterruptedError("Cancelled.")
         probe = run_ffprobe_json(path, cancel_event=cancel_event)
+        _validate_probe(probe)
         fmt = probe.get("format", {})
         format_name = str(fmt.get("format_name", ""))
         format_tags = fmt.get("tags") or {}
@@ -611,7 +904,8 @@ def verify_video(
             for key, value in (stream.get("tags") or {}).items():
                 k = key.lower()
                 if k == "language":
-                    # Retained display/accessibility field; documented in the policy.
+                    if not re.fullmatch(r"[a-z]{3}", str(value).strip()):
+                        bad_stream_tags.append(f"stream {index}: invalid language tag")
                     continue
                 if k == "vendor_id" and str(value).strip() in {"[0][0][0][0]", "FFMP"}:
                     continue
@@ -661,7 +955,9 @@ def verify_video(
                 raise InterruptedError("Cancelled.")
             if sei is True:
                 stream_check = "sei_present"
-                issues.append(f"{vcodec.upper()} stream-level SEI metadata remains")
+                issues.append(
+                    f"{vcodec.upper()} stream-level SEI/metadata or non-structural NAL units remain"
+                )
             elif sei is False:
                 stream_check = "sei_free"
             else:
@@ -671,7 +967,7 @@ def verify_video(
             stream_check = "not_applicable"
 
         if any(tag in format_name for tag in ("mp4", "mov", "m4a", "3gp", "3g2", "mj2")):
-            box_issues = _mp4_metadata_box_issues(path)
+            box_issues = _mp4_metadata_box_issues(path, cancel_event=cancel_event)
             checks["mp4_metadata_boxes_clean"] = not box_issues
             issues.extend(box_issues)
 
@@ -697,6 +993,15 @@ def verify_video(
 # ---------------------------------------------------------------------------
 # FFmpeg command builders
 # ---------------------------------------------------------------------------
+
+
+def _language_args(probe: dict[str, Any]) -> list[str]:
+    args: list[str] = []
+    if _primary_video_stream(probe) is not None:
+        args += ["-metadata:s:v:0", "language=und"]
+    for index in range(len(_audio_streams(probe))):
+        args += [f"-metadata:s:a:{index}", "language=und"]
+    return args
 
 
 def _color_args(vstream: dict[str, Any]) -> list[str]:
@@ -732,9 +1037,10 @@ def _deep_transcode_args(
     hdr = _is_hdr(vstream)
     pixel_format = "yuv420p10le" if hdr else "yuv420p"
     audio = _audio_streams(probe)
+    h264_remove = "|".join(str(t) for t in range(6, 32) if t not in H264_ALLOWED_NAL_TYPES)
     args: list[str] = [
         "-i",
-        os.fspath(source),
+        _ffmpeg_input(source),
         "-map",
         "0:V:0?",
         "-map",
@@ -747,6 +1053,7 @@ def _deep_transcode_args(
         "-dn",
         "-metadata:s:v:0",
         "encoder=",
+        *_language_args(probe),
         "-c:v",
         "libx264",
         "-preset",
@@ -761,7 +1068,7 @@ def _deep_transcode_args(
         "vfr",
         *_color_args(vstream),
         "-bsf:v",
-        "filter_units=remove_types=6",
+        f"filter_units=remove_types={h264_remove}",
     ]
     if audio:
         for index in range(len(audio)):
@@ -783,9 +1090,11 @@ def _deep_transcode_args(
 
 def _stream_copy_video_args(vcodec: str) -> list[str]:
     if vcodec == "h264":
-        return ["-c:v", "copy", "-bsf:v", "filter_units=remove_types=6"]
+        remove = "|".join(str(t) for t in range(6, 32) if t not in H264_ALLOWED_NAL_TYPES)
+        return ["-c:v", "copy", "-bsf:v", f"filter_units=remove_types={remove}"]
     if vcodec == "hevc":
-        return ["-c:v", "copy", "-bsf:v", "filter_units=remove_types=39|40"]
+        remove = "|".join(str(t) for t in range(36, 64))
+        return ["-c:v", "copy", "-bsf:v", f"filter_units=remove_types={remove}"]
     return ["-c:v", "copy"]
 
 
@@ -797,7 +1106,7 @@ def _remux_args(source: Path, tmp_out: Path, probe: dict[str, Any], out_ext: str
     audio = _audio_streams(probe)
     args: list[str] = [
         "-i",
-        os.fspath(source),
+        _ffmpeg_input(source),
         "-map",
         "0:V:0?",
         "-map",
@@ -808,6 +1117,7 @@ def _remux_args(source: Path, tmp_out: Path, probe: dict[str, Any], out_ext: str
         "-1",
         "-sn",
         "-dn",
+        *_language_args(probe),
         *_stream_copy_video_args(vcodec),
     ]
     if audio:
@@ -843,7 +1153,7 @@ def _smart_convert_args(source: Path, tmp_out: Path, probe: dict[str, Any]) -> t
     if video_copy and audio_copy:
         args = [
             "-i",
-            os.fspath(source),
+            _ffmpeg_input(source),
             "-map",
             "0:V:0?",
             "-map",
@@ -854,6 +1164,7 @@ def _smart_convert_args(source: Path, tmp_out: Path, probe: dict[str, Any]) -> t
             "-1",
             "-sn",
             "-dn",
+            *_language_args(probe),
             *_stream_copy_video_args(vcodec),
             "-c:a",
             "copy",
@@ -870,7 +1181,7 @@ def _smart_convert_args(source: Path, tmp_out: Path, probe: dict[str, Any]) -> t
     if video_copy:
         args = [
             "-i",
-            os.fspath(source),
+            _ffmpeg_input(source),
             "-map",
             "0:V:0?",
             "-map",
@@ -881,6 +1192,7 @@ def _smart_convert_args(source: Path, tmp_out: Path, probe: dict[str, Any]) -> t
             "-1",
             "-sn",
             "-dn",
+            *_language_args(probe),
             *_stream_copy_video_args(vcodec),
             *[
                 item
@@ -915,16 +1227,19 @@ def _make_temp_in(workdir: Path, suffix: str) -> Path:
     """Create an empty 0600 output file inside a private work directory."""
     tmp_path = workdir / f"output{suffix}"
     fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    os.close(fd)
+    try:
+        os.fchmod(fd, 0o600)
+    finally:
+        os.close(fd)
     return tmp_path
 
 
 def _processing_timeout(source: Path) -> float:
     """Configurable, size-aware processing deadline for FFmpeg jobs."""
-    override = os.environ.get("TRACEWIPER_FFMPEG_TIMEOUT")
+    override = env_value("TRACEWIPER_FFMPEG_TIMEOUT")
     if override:
         try:
-            return max(0.1, float(override))
+            return min(6 * 3600.0, max(0.1, float(override)))
         except ValueError:
             pass
     try:
@@ -934,97 +1249,92 @@ def _processing_timeout(source: Path) -> float:
     return min(6 * 3600.0, 300.0 + 2.0 * size_mb)
 
 
-_MP4_CONTAINER_BOXES = {b"moov", b"trak", b"mdia", b"minf", b"stbl"}
-_VISUAL_SAMPLE_ENTRIES = {
-    b"avc1",
-    b"avc3",
-    b"hvc1",
-    b"hev1",
-    b"av01",
-    b"vp08",
-    b"vp09",
-    b"mp4v",
-    b"mjpg",
-    b"encv",
-}
-
-
-def _strip_mp4_compressor_names(path: Path) -> None:
+def _strip_mp4_compressor_names(path: Path) -> bool:
     """Zero the 32-byte compressor name in MP4/MOV visual sample entries in place.
 
-    FFmpeg 7 (and some older builds) leave strings like ``Lavc libx264`` in the
-    ``avc1`` sample entry even with ``+bitexact``; ffprobe exposes that field as
-    the stream ``encoder`` tag. Only box headers and tiny ``stsd`` payloads are
-    read, and only the 32-byte name fields are overwritten, so memory use stays
-    tiny and all chunk offsets/faststart layout remain valid.
+    Returns False on any malformed structure or I/O failure so the caller can
+    fail the attempt instead of silently publishing an unpatched output.
     """
     zero_name = b"\x00" * 32
-
     try:
         fh = open(path, "r+b")
     except OSError:
-        return
-
-    with fh:
-        try:
+        return False
+    saw_stsd = False
+    try:
+        with fh:
             fh.seek(0, os.SEEK_END)
             file_size = fh.tell()
 
-            def patch_stsd(start: int, end: int) -> None:
+            def patch_stsd(start: int, end: int) -> bool:
                 length = end - start
                 if length < 8 or length > 16 * 1024 * 1024:
-                    return
+                    return False
                 fh.seek(start)
                 payload = bytearray(fh.read(length))
                 if len(payload) != length:
-                    return
+                    return False
                 entry_count = int.from_bytes(payload[4:8], "big")
+                if entry_count > 4096:
+                    return False
                 pos = 8
                 changed = False
                 for _ in range(entry_count):
                     if pos + 8 > length:
-                        break
+                        return False
                     size = int.from_bytes(payload[pos : pos + 4], "big")
                     fourcc = bytes(payload[pos + 4 : pos + 8])
                     if size < 8 or pos + size > length:
-                        break
-                    if fourcc in _VISUAL_SAMPLE_ENTRIES and size >= 86:
+                        return False
+                    if fourcc in _VISUAL_SAMPLE_ENTRIES:
+                        if size < 86:
+                            return False
                         if payload[pos + 50 : pos + 82] != zero_name:
                             payload[pos + 50 : pos + 82] = zero_name
                             changed = True
                     pos += size
+                if pos != length:
+                    return False
                 if changed:
                     fh.seek(start)
                     fh.write(payload)
+                return True
 
-            def walk(start: int, end: int) -> None:
+            stack = [(0, file_size, 0)]
+            while stack:
+                start, end, depth = stack.pop()
+                if depth > 32:
+                    return False
                 pos = start
                 while pos + 8 <= end:
                     fh.seek(pos)
                     header_bytes = fh.read(16)
                     if len(header_bytes) < 8:
-                        break
+                        return False
                     size = int.from_bytes(header_bytes[0:4], "big")
                     typ = bytes(header_bytes[4:8])
                     header = 8
                     if size == 1:
                         if len(header_bytes) < 16:
-                            break
+                            return False
                         size = int.from_bytes(header_bytes[8:16], "big")
                         header = 16
                     elif size == 0:
                         size = end - pos
                     if size < header or pos + size > end:
-                        break
+                        return False
                     if typ == b"stsd":
-                        patch_stsd(pos + header, pos + size)
-                    elif typ in _MP4_CONTAINER_BOXES:
-                        walk(pos + header, pos + size)
+                        saw_stsd = True
+                        if not patch_stsd(pos + header, pos + size):
+                            return False
+                    elif typ in _MP4_CONTAINERS:
+                        stack.append((pos + header, pos + size, depth + 1))
                     pos += size
-
-            walk(0, file_size)
-        except (OSError, ValueError):
-            return
+                if pos != end:
+                    return False
+            return saw_stsd
+    except (OSError, ValueError):
+        return False
 
 
 def _error_detail(stderr: str) -> str:
@@ -1049,6 +1359,7 @@ def _run_attempt(
     cancel_event: threading.Event | None,
     *,
     timeout: float | None = None,
+    output_budget: int | None = None,
 ) -> tuple[bool, bool, str]:
     """Run FFmpeg; return (ok, canceled, error)."""
     rc, stderr, canceled = run_ffmpeg(args, cancel_event=cancel_event, timeout=timeout)
@@ -1062,8 +1373,13 @@ def _run_attempt(
     if rc != 0 or not tmp_path.is_file() or tmp_path.stat().st_size == 0:
         tmp_path.unlink(missing_ok=True)
         return False, False, _error_detail(stderr)
+    if output_budget is not None and tmp_path.stat().st_size > output_budget:
+        tmp_path.unlink(missing_ok=True)
+        return False, False, "FFmpeg output exceeded the configured size budget."
     if tmp_path.suffix.lower() in MP4_FAMILY_EXTENSIONS:
-        _strip_mp4_compressor_names(tmp_path)
+        if not _strip_mp4_compressor_names(tmp_path):
+            tmp_path.unlink(missing_ok=True)
+            return False, False, "Could not scrub MP4 compressor names."
     return True, False, ""
 
 
@@ -1129,7 +1445,9 @@ def clean_video(
     ext = source.suffix.lower()
 
     try:
+        _check_video_input_size(source)
         probe = run_ffprobe_json(source, cancel_event=cancel_event)
+        _validate_probe(probe)
         if _primary_video_stream(probe) is None:
             raise VideoCleanError("No video stream found.")
         removed = _inspect_from_probe(probe)
@@ -1144,6 +1462,11 @@ def clean_video(
     fallback_reason: str | None = None
     lossless_block = _lossless_block_reason(ext, probe) if not deep_clean else ""
     timeout = _processing_timeout(source)
+    output_budget = _output_budget_for(source)
+    try:
+        source_mode = stat.S_IMODE(source.stat().st_mode)
+    except OSError:
+        source_mode = None
 
     if not deep_clean and not lossless_block:
         out_ext = _clean_container_ext(ext)
@@ -1159,6 +1482,7 @@ def clean_video(
                 tmp_path,
                 cancel_event,
                 timeout=timeout,
+                output_budget=output_budget,
             )
             if canceled:
                 result.canceled = True
@@ -1181,7 +1505,13 @@ def clean_video(
                             "_clean",
                             out_ext,
                             expected_stat=expected_stat,
+                            source_mode=source_mode,
+                            cancel_event=cancel_event,
                         )
+                    except InterruptedError:
+                        result.canceled = True
+                        result.error = "Cancelled."
+                        return result
                     except OSError as exc:
                         result.error = f"Could not save output: {exc}"
                         return result
@@ -1202,7 +1532,7 @@ def clean_video(
             result.error = f"Could not create temporary file: {exc}"
             return result
         finally:
-            shutil.rmtree(workdir, ignore_errors=True)
+            cleanup_workdir(workdir)
 
         if cancel_event is not None and cancel_event.is_set():
             result.canceled = True
@@ -1227,7 +1557,9 @@ def clean_video(
             result.fallback_reason = fallback_reason
             return result
         args = _deep_transcode_args(source, tmp_path, probe, out_ext=".mp4")
-        ok, canceled, error = _run_attempt(args, tmp_path, cancel_event, timeout=timeout)
+        ok, canceled, error = _run_attempt(
+            args, tmp_path, cancel_event, timeout=timeout, output_budget=output_budget
+        )
         if canceled:
             result.canceled = True
             result.error = "Cancelled."
@@ -1256,13 +1588,19 @@ def clean_video(
                 "_clean",
                 ".mp4",
                 expected_stat=expected_stat,
+                source_mode=source_mode,
+                cancel_event=cancel_event,
             )
+        except InterruptedError:
+            result.canceled = True
+            result.error = "Cancelled."
+            return result
         except OSError as exc:
             result.error = f"Could not save output: {exc}"
             result.fallback_reason = fallback_reason
             return result
     finally:
-        shutil.rmtree(workdir, ignore_errors=True)
+        cleanup_workdir(workdir)
 
     result.success = True
     result.output = published
@@ -1310,7 +1648,9 @@ def convert_video(
         result.error = f"Could not create output folder: {exc}"
         return result
     try:
+        _check_video_input_size(source)
         probe = run_ffprobe_json(source, cancel_event=cancel_event)
+        _validate_probe(probe)
         if _primary_video_stream(probe) is None:
             raise VideoCleanError("No video stream found.")
         removed = _inspect_from_probe(probe)
@@ -1324,6 +1664,11 @@ def convert_video(
 
     fallback_reason: str | None = None
     timeout = _processing_timeout(source)
+    output_budget = _output_budget_for(source)
+    try:
+        source_mode = stat.S_IMODE(source.stat().st_mode)
+    except OSError:
+        source_mode = None
     attempts: list[tuple[str, str]] = []
     if force_transcode:
         attempts.append(("force", "transcode"))
@@ -1349,7 +1694,9 @@ def convert_video(
                 args, method = _smart_convert_args(source, tmp_path, probe)
             else:
                 args = _deep_transcode_args(source, tmp_path, probe, out_ext=".mp4")
-            ok, canceled, error = _run_attempt(args, tmp_path, cancel_event, timeout=timeout)
+            ok, canceled, error = _run_attempt(
+                args, tmp_path, cancel_event, timeout=timeout, output_budget=output_budget
+            )
             if canceled:
                 result.canceled = True
                 result.error = "Cancelled."
@@ -1377,7 +1724,13 @@ def convert_video(
                         "_converted",
                         ".mp4",
                         expected_stat=expected_stat,
+                        source_mode=source_mode,
+                        cancel_event=cancel_event,
                     )
+                except InterruptedError:
+                    result.canceled = True
+                    result.error = "Cancelled."
+                    return result
                 except OSError as exc:
                     result.error = f"Could not save output: {exc}"
                     result.fallback_reason = fallback_reason
@@ -1405,7 +1758,7 @@ def convert_video(
             result.fallback_reason = fallback_reason
             return result
         finally:
-            shutil.rmtree(workdir, ignore_errors=True)
+            cleanup_workdir(workdir)
 
     result.error = "Conversion failed."
     return result

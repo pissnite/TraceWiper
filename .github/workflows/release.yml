@@ -6,17 +6,22 @@ on:
       - "v*"
 
 permissions:
-  contents: write
-  id-token: write
-  attestations: write
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
-  build-and-release:
+  build:
     runs-on: ubuntu-24.04
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           fetch-depth: 0
+          persist-credentials: false
       - name: Install build and test tools
         run: |
           sudo apt-get update
@@ -26,17 +31,23 @@ jobs:
       - name: Run test suite before release
         env:
           QT_QPA_PLATFORM: offscreen
+          PIP_DISABLE_PIP_VERSION_CHECK: "1"
         run: |
-          # Packaging tests need the AppImage; run the rest before building it.
           .venv-portable/bin/python -m pytest -q --ignore=tests/test_packaging.py
       - name: Fetch pinned vendor tools and FFmpeg source
         run: |
           ./scripts/fetch_vendor.sh
           ./scripts/fetch_ffmpeg_source.sh dist
       - name: Build AppImage
+        env:
+          TRACEWIPER_RELEASE_BUILD: "1"
         run: ./packaging/build_appimage.sh
-      - name: Verify bundled glibc baseline (<= 2.34)
-        run: python3 ./scripts/check_glibc_max.py build/TraceWiper.AppDir 2.34
+      - name: Verify shipped AppImage glibc baseline (<= 2.34)
+        run: |
+          tmp="$(mktemp -d)"
+          (cd "$tmp" && "$GITHUB_WORKSPACE/dist/TraceWiper-x86_64.AppImage" --appimage-extract >/dev/null)
+          .venv-portable/bin/python ./scripts/check_glibc_max.py "$tmp/squashfs-root" 2.34
+          rm -rf "$tmp"
       - name: Self-test and smoke test AppImage
         env:
           QT_QPA_PLATFORM: offscreen
@@ -51,15 +62,27 @@ jobs:
         run: |
           cd dist
           sha256sum TraceWiper-x86_64.AppImage ffmpeg-n9.1-60-g6e8d120833.tar.gz > SHA256SUMS
-          cat SHA256SUMS
-          python3 - <<'PY'
+          sha256sum -c SHA256SUMS
+          "$GITHUB_WORKSPACE/.venv-portable/bin/python" - <<'PY'
           import datetime
           import hashlib
           import json
           import os
+          import subprocess
           from pathlib import Path
 
           files = ["TraceWiper-x86_64.AppImage", "SHA256SUMS", "ffmpeg-n9.1-60-g6e8d120833.tar.gz"]
+          vendor_files = [
+              os.path.join(os.environ["GITHUB_WORKSPACE"], "vendor", "ffmpeg", "GPLv3.txt"),
+              os.path.join(os.environ["GITHUB_WORKSPACE"], "vendor", "ffmpeg", "readme.txt"),
+          ]
+          vendor_digests = {}
+          for path in vendor_files:
+              h = hashlib.sha256()
+              with open(path, "rb") as handle:
+                  for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                      h.update(chunk)
+              vendor_digests[os.path.basename(path)] = h.hexdigest()
           digests = {}
           for name in files:
               h = hashlib.sha256()
@@ -67,23 +90,28 @@ jobs:
                   for chunk in iter(lambda: handle.read(1024 * 1024), b""):
                       h.update(chunk)
               digests[name] = {"sha256": h.hexdigest(), "bytes": Path(name).stat().st_size}
+          head_commit = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+          tag_ref = subprocess.check_output(["git", "rev-parse", os.environ["GITHUB_REF"]], text=True).strip()
           provenance = {
               "_type": "https://in-toto.io/Statement/v1",
               "predicateType": "https://slsa.dev/provenance/v1",
               "subject": [{"name": name, "digest": {"sha256": digests[name]["sha256"]}} for name in files],
               "predicate": {
                   "buildDefinition": {
-                      "buildType": "https://github.com/pissnite/TraceWiper/release-workflow@v1",
+                      "buildType": "https://github.com/" + os.environ["GITHUB_REPOSITORY"] + "/release-workflow@v2",
                       "externalParameters": {
                           "repository": os.environ["GITHUB_REPOSITORY"],
                           "ref": os.environ["GITHUB_REF"],
-                          "commit": os.environ["GITHUB_SHA"],
+                          "commit": head_commit,
+                          "tag_object": None if tag_ref == head_commit else tag_ref,
                           "workflow": os.environ["GITHUB_WORKFLOW_REF"],
                           "workflow_run_id": os.environ["GITHUB_RUN_ID"],
                           "workflow_run_attempt": os.environ["GITHUB_RUN_ATTEMPT"],
+                          "ffmpegSourceArchive": "ffmpeg-n9.1-60-g6e8d120833.tar.gz",
+                          "vendoredLicenseDigests": vendor_digests,
                       },
                       "resolvedDependencies": [
-                          {"uri": "git+https://github.com/" + os.environ["GITHUB_REPOSITORY"] + "@" + os.environ["GITHUB_SHA"]},
+                          {"uri": "git+https://github.com/" + os.environ["GITHUB_REPOSITORY"] + "@" + head_commit},
                       ],
                   },
                   "runDetails": {
@@ -94,27 +122,69 @@ jobs:
                       },
                   },
               },
-              "artifacts": digests,
           }
           Path("provenance.json").write_text(json.dumps(provenance, indent=2) + "\n", encoding="utf-8")
           PY
-      - name: Attest build provenance (public repositories)
-        if: ${{ !github.event.repository.private }}
-        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8  # v4.2.2
-        with:
-          subject-path: dist/TraceWiper-x86_64.AppImage
+          cat SHA256SUMS
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
-          name: tracewiper-release-${{ github.ref_name }}
+          name: release-${{ github.ref_name }}
           path: |
             dist/TraceWiper-x86_64.AppImage
             dist/SHA256SUMS
             dist/ffmpeg-n9.1-60-g6e8d120833.tar.gz
             dist/provenance.json
+
+  attest:
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131  # v7.0.0
+        with:
+          name: release-${{ github.ref_name }}
+          path: dist
+      - name: Attest build provenance (public repositories)
+        if: ${{ !github.event.repository.private }}
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8  # v4.2.2
+        with:
+          subject-path: |
+            dist/TraceWiper-x86_64.AppImage
+            dist/SHA256SUMS
+            dist/ffmpeg-n9.1-60-g6e8d120833.tar.gz
+
+  publish:
+    needs: [build, attest]
+    runs-on: ubuntu-24.04
+    environment: release
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131  # v7.0.0
+        with:
+          name: release-${{ github.ref_name }}
+          path: dist
+      - name: Verify downloaded release artifacts
+        run: |
+          cd dist
+          sha256sum -c SHA256SUMS
+          python3 -c "import json,hashlib,pathlib; p=json.load(open('provenance.json')); assert all(hashlib.sha256(pathlib.Path(s['name']).read_bytes()).hexdigest()==s['digest']['sha256'] for s in p['subject'])"
       - name: Publish GitHub release from CI-built artifacts
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          set -euo pipefail
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            echo "Release $GITHUB_REF_NAME already exists; refusing to overwrite." >&2
+            exit 1
+          fi
           TITLE="TraceWiper ${GITHUB_REF_NAME#v}"
           NOTES_FILE="docs/release-notes/${GITHUB_REF_NAME}.md"
           COMMON_NOTE="docs/release-notes/_download-note.md"
@@ -135,25 +205,33 @@ jobs:
           else
             NOTES_ARGS=(--notes "$(cat "$COMMON_NOTE")" --generate-notes)
           fi
-          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
-            gh release upload "$GITHUB_REF_NAME" \
-              dist/TraceWiper-x86_64.AppImage \
-              dist/SHA256SUMS \
-              dist/ffmpeg-n9.1-60-g6e8d120833.tar.gz \
-              dist/provenance.json \
-              --clobber
-            if [ "$(gh release view "$GITHUB_REF_NAME" --json isDraft --jq .isDraft)" = "true" ]; then
-              gh release edit "$GITHUB_REF_NAME" --draft=false --title "$TITLE" "${NOTES_ARGS[@]}"
-            else
-              gh release edit "$GITHUB_REF_NAME" --title "$TITLE" "${NOTES_ARGS[@]}"
+          published=0
+          cleanup_failed_release() {
+            if [ "$published" = "0" ]; then
+              gh release delete "$GITHUB_REF_NAME" --yes --cleanup-tag=false >/dev/null 2>&1 || true
             fi
-          else
-            gh release create "$GITHUB_REF_NAME" \
-              dist/TraceWiper-x86_64.AppImage \
-              dist/SHA256SUMS \
-              dist/ffmpeg-n9.1-60-g6e8d120833.tar.gz \
-              dist/provenance.json \
-              --title "$TITLE" \
-              "${NOTES_ARGS[@]}" \
-              --verify-tag
-          fi
+          }
+          trap cleanup_failed_release EXIT
+          gh release create "$GITHUB_REF_NAME" \
+            --draft \
+            --title "$TITLE" \
+            "${NOTES_ARGS[@]}" \
+            --verify-tag
+          gh release upload "$GITHUB_REF_NAME" \
+            dist/TraceWiper-x86_64.AppImage \
+            dist/SHA256SUMS \
+            dist/ffmpeg-n9.1-60-g6e8d120833.tar.gz \
+            dist/provenance.json
+          rm -rf dist/upload-verify
+          mkdir -p dist/upload-verify
+          gh release download "$GITHUB_REF_NAME" --dir dist/upload-verify \
+            --pattern "TraceWiper-x86_64.AppImage" \
+            --pattern "SHA256SUMS" \
+            --pattern "ffmpeg-n9.1-60-g6e8d120833.tar.gz" \
+            --pattern "provenance.json"
+          cd dist/upload-verify
+          sha256sum -c SHA256SUMS
+          python3 -c "import json,hashlib,pathlib; p=json.load(open('provenance.json')); assert all(hashlib.sha256(pathlib.Path(s['name']).read_bytes()).hexdigest()==s['digest']['sha256'] for s in p['subject'])"
+          cd "$GITHUB_WORKSPACE"
+          gh release edit "$GITHUB_REF_NAME" --draft=false
+          published=1

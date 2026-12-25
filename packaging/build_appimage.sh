@@ -5,9 +5,11 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
-# Use an explicit PyInstaller, the portable build venv, .venv, or the active
-# environment (resolved consistently by the release CI job).
-if [ -n "${TRACEWIPER_PYINSTALLER:-}" ]; then
+# Release builds must use the pinned portable environment; dev builds may use
+# .venv or the active environment.
+if [ "${TRACEWIPER_RELEASE_BUILD:-0}" = "1" ]; then
+    PYINSTALLER_CMD=("$ROOT/.venv-portable/bin/pyinstaller")
+elif [ -n "${TRACEWIPER_PYINSTALLER:-}" ]; then
     PYINSTALLER_CMD=("$TRACEWIPER_PYINSTALLER")
 elif [ -x "$ROOT/.venv-portable/bin/pyinstaller" ]; then
     PYINSTALLER_CMD=("$ROOT/.venv-portable/bin/pyinstaller")
@@ -25,62 +27,27 @@ FFMPEG="$ROOT/vendor/ffmpeg/bin/ffmpeg"
 FFPROBE="$ROOT/vendor/ffmpeg/bin/ffprobe"
 APPIMAGETOOL="$ROOT/vendor/appimagetool-x86_64.AppImage"
 APPIMAGE_RUNTIME="$ROOT/vendor/runtime-x86_64"
+JPEGTRAN="$ROOT/vendor/jpegtran"
+LIBJPEG="$ROOT/vendor/libjpeg.so.62"
 OUT="$ROOT/dist/TraceWiper-x86_64.AppImage"
 
-JPEGTRAN="${TRACEWIPER_JPEGTRAN:-}"
-if [ -z "$JPEGTRAN" ] && [ -x "$ROOT/vendor/jpegtran" ]; then
-    JPEGTRAN="$ROOT/vendor/jpegtran"
-fi
-if [ -z "$JPEGTRAN" ]; then
-    JPEGTRAN="$(command -v jpegtran || true)"
-fi
+# Re-verify every pinned vendor artifact and never fall back to host binaries.
+"$ROOT/scripts/fetch_vendor.sh" --verify-only
 
-LIBJPEG="${TRACEWIPER_LIBJPEG:-}"
-if [ -z "$LIBJPEG" ] && [ -f "$ROOT/vendor/libjpeg.so.62" ]; then
-    LIBJPEG="$ROOT/vendor/libjpeg.so.62"
-fi
-if [ -z "$LIBJPEG" ] && [ -f "$ROOT/vendor/libjpeg.so.8" ]; then
-    LIBJPEG="$ROOT/vendor/libjpeg.so.8"
-fi
-if [ -z "$LIBJPEG" ]; then
-    LIBJPEG="$(ldconfig -p 2>/dev/null | awk '/libjpeg\.so\.(62|8) /{if (!found) {print $NF; found=1}}')"
-fi
-if [ -z "$LIBJPEG" ]; then
-    for candidate in /usr/lib/libjpeg.so.8 /usr/lib/x86_64-linux-gnu/libjpeg.so.8 \
-                     /usr/lib/x86_64-linux-gnu/libjpeg.so.62 /usr/lib64/libjpeg.so.8; do
-        if [ -e "$candidate" ]; then LIBJPEG="$candidate"; break; fi
-    done
-fi
-
-if [ "${#PYINSTALLER_CMD[@]}" -eq 0 ]; then
-    echo "Missing build dependency: PyInstaller (install requirements-dev.txt or run scripts/setup_portable_build.sh)" >&2
+if [ "${#PYINSTALLER_CMD[@]}" -eq 0 ] || [ ! -x "${PYINSTALLER_CMD[0]}" ]; then
+    echo "Missing build dependency: PyInstaller (run scripts/setup_portable_build.sh)" >&2
     exit 1
 fi
-for required in "$FFMPEG" "$FFPROBE" "$APPIMAGETOOL" "$APPIMAGE_RUNTIME"; do
+for required in "$FFMPEG" "$FFPROBE" "$APPIMAGETOOL" "$APPIMAGE_RUNTIME" "$JPEGTRAN" "$LIBJPEG"; do
     if [ ! -e "$required" ]; then
         echo "Missing build dependency: $required (run scripts/fetch_vendor.sh)" >&2
         exit 1
     fi
 done
-if [ -z "$JPEGTRAN" ] || [ ! -x "$JPEGTRAN" ]; then
-    echo "Missing jpegtran (run scripts/fetch_vendor.sh or install libjpeg-turbo-progs)." >&2
+if [ ! -x "$JPEGTRAN" ]; then
+    echo "Missing executable jpegtran: $JPEGTRAN" >&2
     exit 1
 fi
-if [ -z "$LIBJPEG" ] || [ ! -e "$LIBJPEG" ]; then
-    echo "Missing libjpeg shared library (run scripts/fetch_vendor.sh or install libjpeg-turbo)." >&2
-    exit 1
-fi
-
-if [ "$JPEGTRAN" != "$ROOT/vendor/jpegtran" ]; then
-    cp "$JPEGTRAN" "$ROOT/vendor/jpegtran"
-fi
-chmod +x "$ROOT/vendor/jpegtran"
-LIB_BASENAME="$(basename "$LIBJPEG")"
-if [ "$LIBJPEG" != "$ROOT/vendor/$LIB_BASENAME" ]; then
-    cp "$(readlink -f "$LIBJPEG")" "$ROOT/vendor/$LIB_BASENAME"
-fi
-export TRACEWIPER_JPEGTRAN="$ROOT/vendor/jpegtran"
-export TRACEWIPER_LIBJPEG="$ROOT/vendor/$LIB_BASENAME"
 
 echo "[1/4] Running PyInstaller..."
 rm -rf "$ROOT/build/pyinstaller-dist" "$ROOT/build/pyinstaller-work"

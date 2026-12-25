@@ -386,6 +386,7 @@ def test_gui_add_folder_remove_clear_and_notices(qtbot, window: MainWindow, tmp_
     assert window._table.rowCount() == 4
     assert "4 files" in window._count_label.text()
     assert "1 unsupported skipped" in window._count_label.text()
+    assert "1 previous output(s) skipped" in window._count_label.text()
 
     window._table.selectRow(0)
     QApplication.processEvents()
@@ -475,3 +476,51 @@ def test_worker_cancel_marks_all_remaining_canceled(qtbot, tmp_path: Path) -> No
     assert all(result.output is None for result in results)
     worker.wait(5000)
     assert not outdir.exists() or list(outdir.iterdir()) == []
+
+
+def test_gui_double_click_opens_output_file(qtbot, window: MainWindow, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from tracewiper.gui import main_window as mw
+
+    opened: list[str] = []
+
+    class FakeDesktopServices:
+        @staticmethod
+        def openUrl(url) -> bool:
+            opened.append(url.toLocalFile())
+            return True
+
+    monkeypatch.setattr(mw, "QDesktopServices", FakeDesktopServices)
+    source = save_png(tmp_path / "photo.png")
+    window.add_paths([str(source)])
+    qtbot.mouseClick(window._primary_btn, Qt.MouseButton.LeftButton)
+    _wait_done(qtbot, window)
+    entry = window._entries[0]
+    assert entry.output is not None
+    window._on_cell_double_clicked(0, 0)
+    assert opened == [str(entry.output)]
+
+
+def test_gui_folder_scan_ignores_symlinks_and_reports_scan_errors(
+    qtbot, window: MainWindow, tmp_path: Path
+) -> None:
+    folder = tmp_path / "album"
+    folder.mkdir()
+    real = save_png(folder / "real.png")
+    (folder / "link.png").symlink_to(real)
+    added, unsupported = window.add_paths([str(folder)])
+    assert added == 1
+    assert unsupported == 1
+    assert [entry.path.name for entry in window._entries] == ["real.png"]
+
+
+def test_gui_folder_scan_cap_reports_issue(qtbot, window: MainWindow, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from tracewiper.gui import main_window as mw
+
+    monkeypatch.setattr(mw, "MAX_FOLDER_FILES", 1)
+    folder = tmp_path / "many"
+    folder.mkdir()
+    save_png(folder / "a.png")
+    save_png(folder / "b.png")
+    added, unsupported = window.add_paths([str(folder)])
+    assert added == 1
+    assert "scan issue" in window._count_label.text()

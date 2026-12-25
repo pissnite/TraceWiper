@@ -22,7 +22,7 @@ def _run_self_test(extra_paths: list[str]) -> int:
     from PIL import Image, PngImagePlugin
 
     from ..core import clean_image, clean_video, convert_video
-    from ..core.tools import ffmpeg_path, ffprobe_path
+    from ..core.tools import env_value, ffmpeg_path, ffprobe_path, run_ffmpeg
 
     print(f"{APP_NAME} {__version__} self-test")
     try:
@@ -121,11 +121,34 @@ def _run_self_test(extra_paths: list[str]) -> int:
             print("HEIC SELF-TEST FAILED:", exc)
             return 1
 
-        for raw_path in extra_paths:
-            path = Path(raw_path)
-            if not path.is_file():
-                print("SELF-TEST FAILED: file not found:", path)
+        video_paths: list[Path] = []
+        if extra_paths:
+            for raw_path in extra_paths:
+                path = Path(raw_path)
+                if not path.is_file():
+                    print("SELF-TEST FAILED: file not found:", path)
+                    return 1
+                video_paths.append(path)
+        else:
+            # Always execute the bundled ffmpeg/ffprobe so release self-tests
+            # exercise the real video pipeline even without a demo clip.
+            probe_video = work / "probe_selftest.mp4"
+            rc, err, canceled = run_ffmpeg(
+                [
+                    "-f", "lavfi", "-i", "testsrc2=size=160x120:rate=24:duration=0.5",
+                    "-f", "lavfi", "-i", "sine=frequency=440:duration=0.5",
+                    "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+                    "-c:a", "aac", "-b:a", "64k", str(probe_video),
+                ],
+                timeout=60,
+                protocol_whitelist="file,crypto,data,lavfi",
+            )
+            if canceled or rc != 0 or not probe_video.is_file():
+                print("VIDEO SELF-TEST FAILED: could not generate probe clip:", err)
                 return 1
+            video_paths.append(probe_video)
+
+        for path in video_paths:
             for deep, label in ((False, "lossless"), (True, "deep")):
                 result = clean_video(path, work / f"video-{label}", deep_clean=deep)
                 if not result.success or result.output is None:
@@ -138,6 +161,10 @@ def _run_self_test(extra_paths: list[str]) -> int:
                 return 1
             print(f"video convert (MP4): OK -> {result.output.name} [{result.method_label}]")
 
+    if "PIL.ImageMath" in sys.modules:
+        print("SELFTEST FAILED: PIL.ImageMath was imported (CVE-2026-137940 surface)")
+        return 1
+    print("PIL.ImageMath is not imported: OK")
     print("SELFTEST OK")
     return 0
 
@@ -151,7 +178,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"{APP_NAME} {__version__}")
         return 0
 
-    smoke_test = "--smoke-test" in args or os.environ.get("TRACEWIPER_SMOKE_TEST") == "1"
+    smoke_test = "--smoke-test" in args or env_value("TRACEWIPER_SMOKE_TEST") == "1"
     file_args = [arg for arg in args[1:] if not arg.startswith("-")]
 
     QApplication.setApplicationName(APP_NAME)

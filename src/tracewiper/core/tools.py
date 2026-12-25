@@ -10,6 +10,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from dataclasses import dataclass, field
@@ -19,6 +20,13 @@ from typing import Any, Sequence
 
 class ToolError(RuntimeError):
     """Raised when a required external tool cannot be found or fails to launch."""
+
+
+def env_value(name: str, default: str | None = None) -> str | None:
+    """Read a tuning environment variable; ignored in frozen builds for consistency."""
+    if getattr(sys, "frozen", False):
+        return default
+    return os.environ.get(name, default)
 
 
 def _bundle_dirs(*, include_appdir: bool = True) -> list[Path]:
@@ -47,10 +55,13 @@ def find_tool(name: str, env_var: str | None = None) -> str | None:
     frozen = bool(getattr(sys, "frozen", False))
     if frozen:
         # Never use APPDIR/environment-derived directories in a frozen bundle.
-        bundle_roots = [Path(getattr(sys, "_MEIPASS", "")).resolve(), Path(sys.executable).resolve().parent]
+        meipass = getattr(sys, "_MEIPASS", None)
+        if not meipass or not Path(meipass).is_dir():
+            return None
+        bundle_roots = [Path(meipass).resolve(), Path(sys.executable).resolve().parent]
         for directory in _bundle_dirs(include_appdir=False):
             candidate = (directory / name).resolve()
-            if not any(candidate.is_relative_to(root) for root in bundle_roots if str(root) != "."):
+            if not any(candidate.is_relative_to(root) for root in bundle_roots):
                 continue
             if candidate.is_file() and os.access(candidate, os.X_OK):
                 return str(candidate)
@@ -125,13 +136,44 @@ def jpegtran_path() -> str | None:
 
 
 def _signal_process_group(proc: subprocess.Popen, sig: int) -> None:
+    if proc.returncode is not None:
+        return
+    try:
+        os.killpg(proc.pid, 0)
+    except (ProcessLookupError, PermissionError, OSError):
+        return
     try:
         os.killpg(proc.pid, sig)
     except (ProcessLookupError, PermissionError, OSError):
-        try:
-            proc.send_signal(sig)
-        except OSError:
-            pass
+        pass
+
+
+def _env_mb(name: str, default_mb: int, *, min_mb: int = 64, max_mb: int = 65536) -> int:
+    raw = env_value(name)
+    if raw is None:
+        return default_mb
+    try:
+        value = int(float(raw))
+    except (ValueError, TypeError):
+        return default_mb
+    if not (min_mb <= value <= max_mb):
+        return default_mb
+    return value
+
+
+def _child_env() -> dict[str, str]:
+    """Minimal helper environment: drops LD_PRELOAD, FFREPORT, PYTHONPATH, etc."""
+    env = {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "HOME": os.environ.get("HOME", "/tmp"),
+        "TMPDIR": os.environ.get("TMPDIR", "/tmp"),
+        "LANG": "C",
+        "LC_ALL": "C",
+    }
+    ld_path = os.environ.get("LD_LIBRARY_PATH")
+    if ld_path:
+        env["LD_LIBRARY_PATH"] = ld_path
+    return env
 
 
 def _apply_child_limits(proc: subprocess.Popen, timeout: float | None) -> None:
@@ -141,38 +183,49 @@ def _apply_child_limits(proc: subprocess.Popen, timeout: float | None) -> None:
     except (OSError, ValueError, AttributeError):
         pass
     if timeout:
-        cpu = max(1, int(math.ceil(timeout)) + 30)
+        cpu = max(1, int(math.ceil(min(timeout, 6 * 3600))) + 30)
         try:
             resource.prlimit(proc.pid, resource.RLIMIT_CPU, (cpu, cpu))
         except (OSError, ValueError, AttributeError):
             pass
-    for env_name, limit_name in (
-        ("TRACEWIPER_CHILD_AS_MB", "RLIMIT_AS"),
-        ("TRACEWIPER_CHILD_FSIZE_MB", "RLIMIT_FSIZE"),
+    for env_name, limit_name, default_mb, min_mb, max_mb in (
+        ("TRACEWIPER_CHILD_AS_MB", "RLIMIT_AS", 8192, 256, 65536),
+        ("TRACEWIPER_CHILD_FSIZE_MB", "RLIMIT_FSIZE", 32768, 64, 65536),
     ):
-        raw = os.environ.get(env_name)
-        if not raw:
-            continue
+        limit = _env_mb(env_name, default_mb, min_mb=min_mb, max_mb=max_mb) * 1024 * 1024
         try:
-            limit = int(float(raw) * 1024 * 1024)
-            if limit > 0:
-                resource.prlimit(proc.pid, getattr(resource, limit_name), (limit, limit))
+            resource.prlimit(proc.pid, getattr(resource, limit_name), (limit, limit))
         except (OSError, ValueError, AttributeError, TypeError):
             pass
 
 
 def _stop_process_group(proc: subprocess.Popen, *, graceful: bool) -> None:
-    if graceful:
+    if graceful and proc.returncode is None:
         _signal_process_group(proc, signal.SIGTERM)
         try:
             proc.wait(timeout=2)
         except subprocess.TimeoutExpired:
             pass
-    _signal_process_group(proc, signal.SIGKILL)
+    if proc.returncode is None:
+        _signal_process_group(proc, signal.SIGKILL)
     try:
         proc.wait(timeout=5)
     except subprocess.TimeoutExpired:
         pass
+
+
+def _read_tail(file_obj, limit: int = 65536) -> str:
+    try:
+        file_obj.flush()
+    except Exception:
+        pass
+    try:
+        file_obj.seek(0, os.SEEK_END)
+        size = file_obj.tell()
+        file_obj.seek(max(0, size - limit))
+        return file_obj.read().decode("utf-8", "replace")
+    except Exception:
+        return ""
 
 
 def run_process(
@@ -180,58 +233,71 @@ def run_process(
     *,
     cancel_event: threading.Event | None = None,
     timeout: float | None = None,
+    stdin_path: Path | None = None,
+    stdout_path: Path | None = None,
 ) -> tuple[int, str, bool]:
     """Run a subprocess, returning ``(returncode, stderr, canceled)``.
 
-    Helpers run in their own session/process group so timeout and cancellation
-    kill the whole helper tree. The process is terminated promptly when
-    ``cancel_event`` is set, or killed when the timeout expires (returncode 124).
+    Helpers run in their own session/process group with rlimits and a minimal
+    environment. Stderr is capped to its last 64 KiB via a temporary file.
     """
+    stdin_handle = open(stdin_path, "rb") if stdin_path is not None else None
+    stdout_handle = open(stdout_path, "wb") if stdout_path is not None else None
+    stderr_file = tempfile.TemporaryFile()
     try:
-        proc = subprocess.Popen(
-            list(cmd),
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
-            text=True,
-            errors="replace",
-            start_new_session=True,
-        )
-    except OSError as exc:
-        raise ToolError(f"Could not start '{cmd[0]}': {exc}") from exc
-    _apply_child_limits(proc, timeout)
-
-    deadline = time.monotonic() + timeout if timeout else None
-    canceled = False
-    timed_out = False
-    stderr = ""
-    while True:
         try:
-            _, stderr = proc.communicate(timeout=0.1)
-            break
-        except subprocess.TimeoutExpired:
-            if cancel_event is not None and cancel_event.is_set():
-                canceled = True
-                _stop_process_group(proc, graceful=True)
-                try:
-                    _, stderr = proc.communicate(timeout=1)
-                except (subprocess.TimeoutExpired, ValueError):
-                    stderr = ""
-                break
-            if deadline is not None and time.monotonic() > deadline:
-                timed_out = True
-                _stop_process_group(proc, graceful=False)
-                try:
-                    _, stderr = proc.communicate(timeout=1)
-                except (subprocess.TimeoutExpired, ValueError):
-                    stderr = ""
-                break
+            proc = subprocess.Popen(
+                list(cmd),
+                stdin=stdin_handle if stdin_handle is not None else subprocess.DEVNULL,
+                stdout=stdout_handle if stdout_handle is not None else subprocess.DEVNULL,
+                stderr=stderr_file,
+                start_new_session=True,
+                env=_child_env(),
+            )
+        except OSError as exc:
+            raise ToolError(f"Could not start '{cmd[0]}': {exc}") from exc
+        _apply_child_limits(proc, timeout)
 
-    if canceled:
-        return proc.returncode if proc.returncode is not None else -15, stderr or "", True
-    if timed_out:
-        return 124, (stderr or "") + "\nTimed out.", False
-    return proc.returncode, stderr or "", False
+        deadline = time.monotonic() + timeout if timeout else None
+        canceled = False
+        timed_out = False
+        while True:
+            try:
+                proc.wait(timeout=0.1)
+                break
+            except subprocess.TimeoutExpired:
+                if cancel_event is not None and cancel_event.is_set():
+                    canceled = True
+                    _stop_process_group(proc, graceful=True)
+                    break
+                if deadline is not None and time.monotonic() > deadline:
+                    timed_out = True
+                    _stop_process_group(proc, graceful=False)
+                    break
+        stderr = _read_tail(stderr_file)
+        returncode = proc.returncode if proc.returncode is not None else -1
+        if canceled:
+            return returncode if returncode not in (0, -1) else -15, stderr, True
+        if timed_out:
+            return 124, stderr + "\nTimed out.", False
+        return returncode, stderr, False
+    finally:
+        for handle in (stdin_handle, stdout_handle, stderr_file):
+            if handle is not None:
+                try:
+                    handle.close()
+                except OSError:
+                    pass
+
+
+_MP4_FAMILY_SUFFIXES = {".mp4", ".m4v", ".mov", ".qt", ".3gp", ".3g2", ".f4v"}
+
+
+def file_input_options(path: str | Path) -> list[str]:
+    """Input-specific hardening options (mov-only options must not be global)."""
+    if Path(path).suffix.lower() in _MP4_FAMILY_SUFFIXES:
+        return ["-enable_drefs", "0"]
+    return []
 
 
 def run_ffmpeg(
@@ -239,9 +305,28 @@ def run_ffmpeg(
     *,
     cancel_event: threading.Event | None = None,
     timeout: float | None = None,
+    protocol_whitelist: str = "file,crypto,data",
 ) -> tuple[int, str, bool]:
     ffmpeg = ffmpeg_path()
-    cmd = [ffmpeg, "-hide_banner", "-nostdin", "-y", "-loglevel", "error", *args]
+    extra: list[str] = []
+    if "-i" in args:
+        idx = list(args).index("-i")
+        if idx + 1 < len(args):
+            extra = file_input_options(args[idx + 1])
+    cmd = [
+        ffmpeg,
+        "-hide_banner",
+        "-nostdin",
+        "-y",
+        "-loglevel",
+        "error",
+        "-max_alloc",
+        "268435456",
+        "-protocol_whitelist",
+        protocol_whitelist,
+        *extra,
+        *args,
+    ]
     return run_process(cmd, cancel_event=cancel_event, timeout=timeout)
 
 
@@ -253,12 +338,15 @@ def run_ffprobe_json(
 ) -> dict[str, Any]:
     ffprobe = ffprobe_path()
     # Resolve to an absolute path so a filename beginning with "-" can never be
-    # interpreted as an ffprobe option.
+    # interpreted as an ffprobe option or protocol URL.
     probe_path = Path(path).expanduser().resolve()
     cmd = [
         ffprobe,
         "-v",
         "error",
+        "-protocol_whitelist",
+        "file",
+        *file_input_options(probe_path),
         "-print_format",
         "json",
         "-show_format",
@@ -266,54 +354,58 @@ def run_ffprobe_json(
         "-show_chapters",
         os.fspath(probe_path),
     ]
+    stdout_file = tempfile.TemporaryFile()
+    stderr_file = tempfile.TemporaryFile()
     try:
-        proc = subprocess.Popen(
-            cmd,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            errors="replace",
-            start_new_session=True,
-        )
-    except OSError as exc:
-        raise ToolError(f"ffprobe failed to inspect '{path}': {exc}") from exc
-    _apply_child_limits(proc, timeout)
-    deadline = time.monotonic() + timeout
-    canceled = False
-    timed_out = False
-    stdout = ""
-    stderr = ""
-    while True:
         try:
-            stdout, stderr = proc.communicate(timeout=0.1)
-            break
-        except subprocess.TimeoutExpired:
-            if cancel_event is not None and cancel_event.is_set():
-                canceled = True
-                _stop_process_group(proc, graceful=True)
-                try:
-                    stdout, stderr = proc.communicate(timeout=1)
-                except (subprocess.TimeoutExpired, ValueError):
-                    pass
+            proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=stdout_file,
+                stderr=stderr_file,
+                start_new_session=True,
+                env=_child_env(),
+            )
+        except OSError as exc:
+            raise ToolError(f"ffprobe failed to inspect '{path}': {exc}") from exc
+        _apply_child_limits(proc, timeout)
+        deadline = time.monotonic() + timeout
+        canceled = False
+        timed_out = False
+        while True:
+            try:
+                proc.wait(timeout=0.1)
                 break
-            if time.monotonic() > deadline:
-                timed_out = True
-                _stop_process_group(proc, graceful=False)
-                try:
-                    stdout, stderr = proc.communicate(timeout=1)
-                except (subprocess.TimeoutExpired, ValueError):
-                    pass
-                break
-    if canceled:
-        raise ToolError("Cancelled.")
-    if timed_out:
-        raise ToolError(f"ffprobe timed out after {timeout:.0f}s while reading media file.")
-    if proc.returncode != 0:
-        detail = stderr.strip().splitlines()[-1] if stderr.strip() else "unknown error"
-        raise ToolError(f"Could not read media file: {detail}")
-    try:
-        data = json.loads(stdout or "{}")
-    except json.JSONDecodeError as exc:
-        raise ToolError("ffprobe returned invalid JSON.") from exc
-    return data
+            except subprocess.TimeoutExpired:
+                if cancel_event is not None and cancel_event.is_set():
+                    canceled = True
+                    _stop_process_group(proc, graceful=True)
+                    break
+                if time.monotonic() > deadline:
+                    timed_out = True
+                    _stop_process_group(proc, graceful=False)
+                    break
+        stderr = _read_tail(stderr_file)
+        if canceled:
+            raise ToolError("Cancelled.")
+        if timed_out:
+            raise ToolError(f"ffprobe timed out after {timeout:.0f}s while reading media file.")
+        if proc.returncode != 0:
+            detail = stderr.strip().splitlines()[-1] if stderr.strip() else "unknown error"
+            raise ToolError(f"Could not read media file: {detail}")
+        stdout_file.seek(0, os.SEEK_END)
+        if stdout_file.tell() > 16 * 1024 * 1024:
+            raise ToolError("ffprobe output is too large to inspect safely.")
+        stdout_file.seek(0)
+        stdout = stdout_file.read(16 * 1024 * 1024).decode("utf-8", "replace")
+        try:
+            data = json.loads(stdout or "{}")
+        except json.JSONDecodeError as exc:
+            raise ToolError("ffprobe returned invalid JSON.") from exc
+        return data
+    finally:
+        for handle in (stdout_file, stderr_file):
+            try:
+                handle.close()
+            except OSError:
+                pass

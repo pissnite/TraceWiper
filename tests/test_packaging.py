@@ -108,7 +108,7 @@ def test_appimage_version_and_self_test() -> None:
     assert os.access(APPIMAGE, os.X_OK)
     version = _run([APPIMAGE, "--appimage-extract-and-run", "--version"], timeout=90)
     assert version.returncode == 0, version.stdout
-    assert "TraceWiper 1.0.0" in version.stdout
+    assert "TraceWiper 1.0.1" in version.stdout
 
     proc = _run([APPIMAGE, "--appimage-extract-and-run", "--self-test", str(demo)], timeout=240)
     assert proc.returncode == 0, proc.stdout
@@ -147,3 +147,42 @@ def test_appimage_gui_smoke_offscreen_and_native() -> None:
             timeout=90,
         )
         assert native.returncode == 0, native.stdout
+
+
+def test_source_self_test_without_demo_exercises_video_pipeline() -> None:
+    proc = _run([sys.executable, "app.py", "--self-test"], timeout=180)
+    assert proc.returncode == 0, proc.stdout
+    assert "video clean (lossless): OK" in proc.stdout
+    assert "video clean (deep): OK" in proc.stdout
+    assert "video convert (MP4): OK" in proc.stdout
+    assert "PIL.ImageMath is not imported: OK" in proc.stdout
+    assert "SELFTEST OK" in proc.stdout
+
+
+def test_requirements_lock_matches_pinned_python_and_essentials() -> None:
+    lock = (ROOT / "requirements.lock").read_text(encoding="utf-8")
+    assert "pip-compile with Python 3.13" in lock
+    assert "pyside6-essentials==" in lock
+    assert "pyside6-webengine" not in lock
+    requirements = (ROOT / "requirements.txt").read_text(encoding="utf-8")
+    assert "PySide6-Essentials==" in requirements
+    assert "PySide6==" not in requirements
+
+
+def test_source_never_imports_pil_imagemath() -> None:
+    import ast
+
+    src = ROOT / "src"
+    offenders = []
+    for path in src.rglob("*.py"):
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                if any("ImageMath" in alias.name for alias in node.names):
+                    offenders.append(str(path.relative_to(ROOT)))
+            elif isinstance(node, ast.ImportFrom):
+                if "ImageMath" in (node.module or "") or any(
+                    "ImageMath" in alias.name for alias in node.names
+                ):
+                    offenders.append(str(path.relative_to(ROOT)))
+    assert offenders == []

@@ -897,3 +897,91 @@ def test_lossless_png_strip_does_not_touch_pixels_or_original(tmp_path: Path) ->
     assert source.read_bytes() == before
     with Image.open(result.output) as im:
         assert im.size == (160, 120)
+
+
+def test_inspect_failure_uses_explicit_sentinel(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from tracewiper.core import image_ops
+
+    corrupt = tmp_path / "corrupt.jpg"
+    corrupt.write_bytes(b"\xff\xd8\xff\xe0\x00\x10")
+    assert image_ops.INSPECT_FAILED_LABEL in inspect_image_metadata(corrupt)
+
+    source = save_bmp(tmp_path / "image.bmp")
+    monkeypatch.setattr(
+        image_ops,
+        "_pillow_metadata_names",
+        lambda *args, **kwargs: [image_ops.INSPECT_FAILED_LABEL],
+    )
+    result = clean_image(source, tmp_path / "out")
+    assert result.success, result.error
+    assert image_ops.INSPECT_FAILED_LABEL in result.removed
+    assert "Could not inspect" in result.message
+
+
+def test_jpeg_nonstructural_marker_is_removed_and_audited(tmp_path: Path) -> None:
+    source = save_jpeg(tmp_path / "dnl.jpg", trailing=False)
+    raw = source.read_bytes()
+    # DNL (0xFFDC) is not a structural marker and must be stripped, not copied.
+    dirty = tmp_path / "dnl_dirty.jpg"
+    dirty.write_bytes(raw[:2] + b"\xff\xdc\x00\x0bDNLCANARY" + raw[2:])
+    assert not verify_image(dirty).verified
+    result = clean_image(dirty, tmp_path / "out")
+    assert result.success, result.error
+    assert result.verification is not None and result.verification.verified
+    assert b"DNLCANARY" not in result.output.read_bytes()
+
+
+def test_stale_workdirs_are_swept(tmp_path: Path) -> None:
+    import os
+    import time
+
+    from tracewiper.core import constants
+
+    dest = tmp_path / "out"
+    dest.mkdir()
+    old_dir = dest / ".tracewiper-old"
+    old_dir.mkdir()
+    old_stage = dest / ".tracewiper-stage-old"
+    old_stage.write_bytes(b"partial")
+    fresh_dir = dest / ".tracewiper-fresh"
+    fresh_dir.mkdir()
+    stale = time.time() - constants.STALE_WORKDIR_AGE_SECONDS - 60
+    os.utime(old_dir, (stale, stale))
+    os.utime(old_stage, (stale, stale))
+    constants.sweep_stale_workdirs(dest)
+    assert not old_dir.exists()
+    assert not old_stage.exists()
+    assert fresh_dir.exists()
+
+
+def test_process_file_rejects_changed_source_inode(tmp_path: Path) -> None:
+    from tracewiper.core import Action, process_file
+
+    source = save_png(tmp_path / "image.png")
+    result = process_file(source, Action.CLEAN, output_dir=tmp_path / "out", expected_stat=(0, 0))
+    assert not result.success
+    assert "changed since it was added" in (result.error or "")
+    assert not (tmp_path / "out").exists()
+
+
+def test_private_source_permissions_are_preserved(tmp_path: Path) -> None:
+    import stat
+
+    source = save_png(tmp_path / "private.png")
+    os.chmod(source, 0o600)
+    result = clean_image(source, tmp_path / "out")
+    assert result.success, result.error
+    assert stat.S_IMODE(result.output.stat().st_mode) == 0o600
+
+
+def test_make_temp_in_refuses_planted_symlink(tmp_path: Path) -> None:
+    from tracewiper.core.image_ops import _make_temp_in
+
+    work = tmp_path / "work"
+    work.mkdir()
+    target = tmp_path / "target.txt"
+    target.write_text("do not overwrite")
+    (work / "output.png").symlink_to(target)
+    with pytest.raises(FileExistsError):
+        _make_temp_in(work, ".png")
+    assert target.read_text() == "do not overwrite"

@@ -12,6 +12,8 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         with:
           python-version: "3.13"
@@ -20,9 +22,10 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y ffmpeg libjpeg-turbo-progs libegl1 libxkbcommon0 libxkbcommon-x11-0 libxcb-cursor0
       - name: Install hash-locked Python dependencies
+        env:
+          PIP_DISABLE_PIP_VERSION_CHECK: "1"
         run: |
-          python -m pip install --upgrade pip
-          python -m pip install --require-hashes -r requirements.lock
+          python -m pip install --only-binary :all: --index-url https://pypi.org/simple --require-hashes -r requirements.lock
       - name: Run tests (offscreen Qt)
         env:
           QT_QPA_PLATFORM: offscreen
@@ -32,6 +35,8 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
       - name: Install build tools
         run: |
           sudo apt-get update
@@ -43,9 +48,15 @@ jobs:
           ./scripts/fetch_vendor.sh
           ./scripts/fetch_ffmpeg_source.sh dist
       - name: Build AppImage
+        env:
+          TRACEWIPER_RELEASE_BUILD: "1"
         run: ./packaging/build_appimage.sh
-      - name: Verify bundled glibc baseline (<= 2.34)
-        run: python3 ./scripts/check_glibc_max.py build/TraceWiper.AppDir 2.34
+      - name: Verify shipped AppImage glibc baseline (<= 2.34)
+        run: |
+          tmp="$(mktemp -d)"
+          (cd "$tmp" && "$GITHUB_WORKSPACE/dist/TraceWiper-x86_64.AppImage" --appimage-extract >/dev/null)
+          .venv-portable/bin/python ./scripts/check_glibc_max.py "$tmp/squashfs-root" 2.34
+          rm -rf "$tmp"
       - name: Self-test and smoke test AppImage
         env:
           QT_QPA_PLATFORM: offscreen
@@ -60,8 +71,9 @@ jobs:
           sha256sum TraceWiper-x86_64.AppImage ffmpeg-n9.1-60-g6e8d120833.tar.gz > SHA256SUMS
           cat SHA256SUMS
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        if: github.event_name == 'push'
         with:
-          name: tracewiper-appimage
+          name: ci-build-${{ github.sha }}-not-a-release
           path: |
             dist/TraceWiper-x86_64.AppImage
             dist/SHA256SUMS

@@ -935,3 +935,13 @@ def test_verify_video_xattr_error_fails_closed(tmp_path: Path, monkeypatch: pyte
 
 def test_video_empty_summary_only_claims_ffprobe_visibility() -> None:
     assert video_ops._removed_summary([]) == "No FFprobe-visible container/stream metadata found; file rewritten clean."
+
+
+def test_video_input_budget_and_probe_validation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from tracewiper.core import video_ops
+
+    source = make_video(tmp_path / "clip.mp4", vcodec="h264", acodec="aac", metadata=False)
+    monkeypatch.setattr(video_ops, "MAX_VIDEO_INPUT_BYTES", 1024)
+    result = clean_video(source, tmp_path / "out", deep_clean=False)
+    assert not result.success
+    assert "too large" in (result.error or "").lower()

@@ -4,7 +4,27 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 VENDOR="$ROOT/vendor"
-mkdir -p "$VENDOR"
+VERIFY_ONLY=0
+if [ "${1:-}" = "--verify-only" ]; then
+    VERIFY_ONLY=1
+fi
+TMP_FF=""
+TMP_JP=""
+TMP_DEB=""
+cleanup() {
+    [ -n "$TMP_FF" ] && rm -rf "$TMP_FF"
+    [ -n "$TMP_JP" ] && rm -rf "$TMP_JP"
+    [ -n "$TMP_DEB" ] && rm -rf "$TMP_DEB"
+    return 0
+}
+trap cleanup EXIT
+if [ "$VERIFY_ONLY" = "0" ]; then
+    mkdir -p "$VENDOR"
+fi
+if [ ! -d "$VENDOR" ]; then
+    echo "Missing vendor directory: $VENDOR (run scripts/fetch_vendor.sh)" >&2
+    exit 1
+fi
 
 # Immutable FFmpeg-Builds autobuild tag + versioned shared-library asset.
 # Shared libraries avoid duplicating the same FFmpeg code in both binaries.
@@ -24,8 +44,10 @@ libswresample.so.7 267ca9dcca05f803d55ff3a35e7b50646d125af7357c32cdd47fe09ab6775
 libswscale.so.10 0f14a01c840238b6f18fe9f1ee315ae2357b89c3784a7a965652245cb04aa66f
 "
 # Exact corresponding FFmpeg source for the build above (commit 6e8d120833).
-FFMPEG_SOURCE_URL="https://api.github.com/repos/FFmpeg/FFmpeg/tarball/6e8d12083321657c87c12cb0312bc865005d3683"
-FFMPEG_SOURCE_SHA256="4a9fcb568683d5a33cdba0ce9f9d75b03ddf583e3062ec74ffd6e541af3f58d4"
+FFMPEG_SOURCE_URL="https://github.com/FFmpeg/FFmpeg/archive/6e8d12083321657c87c12cb0312bc865005d3683.tar.gz"
+FFMPEG_SOURCE_SHA256="0f3628e8c598be73b22d0f0d84ad548647f0a30e56d46ece072087363db9db2d"
+FFMPEG_GPLV3_SHA256="8ceb4b9ee5adedde47b31e975c1d90c73ad27b6b165a1dcd80c7c545eb65b903"
+FFMPEG_README_SHA256="4a2e018f0512b7bdc2da73453395778ce1bca1e01bfd7db0d7f133bd3203eb02"
 
 # Immutable appimagetool release (not the rolling continuous tag).
 APPIMAGETOOL_URL="https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-x86_64.AppImage"
@@ -58,31 +80,20 @@ extract_deb_file() {
     local deb="$1" member="$2" out="$3"
     local tmp
     tmp="$(mktemp -d)"
+    TMP_DEB="$tmp"
     (
         cd "$tmp"
         ar x "$deb"
-        tar -xf data.tar.* "./${member}"
+        data_member="$(ar t "$deb" | awk '/^data\.tar\./{print; exit}')"
+        tar --no-same-owner --no-same-permissions --warning=no-unknown-keyword -xf "$data_member" "./${member}"
     )
     cp "$tmp/${member}" "$out"
     rm -rf "$tmp"
+    TMP_DEB=""
 }
 
-if [ ! -x "$VENDOR/ffmpeg/bin/ffmpeg" ] || [ ! -x "$VENDOR/ffmpeg/bin/ffprobe" ]; then
-    echo "Downloading pinned FFmpeg-Builds GPLv3 shared-library archive..."
-    ARCHIVE="$VENDOR/ffmpeg-release-shared.tar.xz"
-    curl -fL --retry 3 -o "$ARCHIVE" "$FFMPEG_URL"
-    check_sha256 "$FFMPEG_ARCHIVE_SHA256" "$ARCHIVE"
-    TMP_FF="$(mktemp -d)"
-    tar -xJf "$ARCHIVE" -C "$TMP_FF" --strip-components=1
-    rm -rf "$VENDOR/ffmpeg"
-    mkdir -p "$VENDOR/ffmpeg/bin" "$VENDOR/ffmpeg/lib"
-    cp "$TMP_FF/bin/ffmpeg" "$TMP_FF/bin/ffprobe" "$VENDOR/ffmpeg/bin/"
-    while read -r soname expected; do
-        [ -n "$soname" ] || continue
-        cp -L "$TMP_FF/lib/$soname" "$VENDOR/ffmpeg/lib/$soname"
-    done <<< "$FFMPEG_LIB_SHA256_LINES"
-    cp "$TMP_FF/LICENSE.txt" "$VENDOR/ffmpeg/GPLv3.txt"
-    cat > "$VENDOR/ffmpeg/readme.txt" <<EOF
+write_ffmpeg_readme() {
+    cat > "$1" <<EOF
 FFmpeg/FFprobe shared-library GPLv3 build
 Archive: ${FFMPEG_URL}
 Archive SHA-256: ${FFMPEG_ARCHIVE_SHA256}
@@ -91,7 +102,26 @@ Corresponding source: ${FFMPEG_SOURCE_URL}
 Corresponding source SHA-256: ${FFMPEG_SOURCE_SHA256}
 Build provider: https://github.com/FFmpeg-Builds/FFmpeg-Builds (tag ${FFMPEG_TAG})
 EOF
+}
+
+if [ "$VERIFY_ONLY" = "0" ] && { [ ! -x "$VENDOR/ffmpeg/bin/ffmpeg" ] || [ ! -x "$VENDOR/ffmpeg/bin/ffprobe" ]; }; then
+    echo "Downloading pinned FFmpeg-Builds GPLv3 shared-library archive..."
+    ARCHIVE="$VENDOR/ffmpeg-release-shared.tar.xz"
+    curl -fL --retry 3 -o "$ARCHIVE" "$FFMPEG_URL"
+    check_sha256 "$FFMPEG_ARCHIVE_SHA256" "$ARCHIVE"
+    TMP_FF="$(mktemp -d)"
+    tar --no-same-owner --no-same-permissions --warning=no-unknown-keyword -xJf "$ARCHIVE" -C "$TMP_FF" --strip-components=1
+    rm -rf "$VENDOR/ffmpeg"
+    mkdir -p "$VENDOR/ffmpeg/bin" "$VENDOR/ffmpeg/lib"
+    cp "$TMP_FF/bin/ffmpeg" "$TMP_FF/bin/ffprobe" "$VENDOR/ffmpeg/bin/"
+    while read -r soname expected; do
+        [ -n "$soname" ] || continue
+        cp -L "$TMP_FF/lib/$soname" "$VENDOR/ffmpeg/lib/$soname"
+    done <<< "$FFMPEG_LIB_SHA256_LINES"
+    cp "$TMP_FF/LICENSE.txt" "$VENDOR/ffmpeg/GPLv3.txt"
+    write_ffmpeg_readme "$VENDOR/ffmpeg/readme.txt"
     rm -rf "$TMP_FF" "$ARCHIVE"
+    TMP_FF=""
 else
     echo "FFmpeg/FFprobe shared build already present; verifying hashes..."
 fi
@@ -101,8 +131,13 @@ while read -r soname expected; do
     [ -n "$soname" ] || continue
     check_sha256 "$expected" "$VENDOR/ffmpeg/lib/$soname"
 done <<< "$FFMPEG_LIB_SHA256_LINES"
+check_sha256 "$FFMPEG_GPLV3_SHA256" "$VENDOR/ffmpeg/GPLv3.txt"
+if [ "$VERIFY_ONLY" = "0" ]; then
+    write_ffmpeg_readme "$VENDOR/ffmpeg/readme.txt"
+fi
+check_sha256 "$FFMPEG_README_SHA256" "$VENDOR/ffmpeg/readme.txt"
 
-if [ ! -x "$VENDOR/appimagetool-x86_64.AppImage" ]; then
+if [ "$VERIFY_ONLY" = "0" ] && [ ! -x "$VENDOR/appimagetool-x86_64.AppImage" ]; then
     echo "Downloading appimagetool 1.9.1 (pinned SHA256)..."
     curl -fL --retry 3 -o "$VENDOR/appimagetool-x86_64.AppImage" "$APPIMAGETOOL_URL"
     chmod +x "$VENDOR/appimagetool-x86_64.AppImage"
@@ -111,7 +146,7 @@ else
 fi
 check_sha256 "$APPIMAGETOOL_SHA256" "$VENDOR/appimagetool-x86_64.AppImage"
 
-if [ ! -f "$VENDOR/runtime-x86_64" ]; then
+if [ "$VERIFY_ONLY" = "0" ] && [ ! -f "$VENDOR/runtime-x86_64" ]; then
     echo "Downloading pinned AppImage type2 runtime..."
     curl -fL --retry 3 -o "$VENDOR/runtime-x86_64" "$APPIMAGE_RUNTIME_URL"
 else
@@ -119,7 +154,7 @@ else
 fi
 check_sha256 "$APPIMAGE_RUNTIME_SHA256" "$VENDOR/runtime-x86_64"
 
-if [ ! -x "$VENDOR/jpegtran" ] || [ ! -f "$VENDOR/libjpeg.so.62" ]; then
+if [ "$VERIFY_ONLY" = "0" ] && { [ ! -x "$VENDOR/jpegtran" ] || [ ! -f "$VENDOR/libjpeg.so.62" ]; }; then
     echo "Downloading pinned Debian jpegtran + libjpeg-turbo..."
     TMP_JP="$(mktemp -d)"
     curl -fL --retry 3 -o "$TMP_JP/progs.deb" "$JPEGTRAN_DEB_URL"
@@ -130,6 +165,7 @@ if [ ! -x "$VENDOR/jpegtran" ] || [ ! -f "$VENDOR/libjpeg.so.62" ]; then
     extract_deb_file "$TMP_JP/lib.deb" "usr/lib/x86_64-linux-gnu/libjpeg.so.62.3.0" "$VENDOR/libjpeg.so.62"
     chmod +x "$VENDOR/jpegtran"
     rm -rf "$TMP_JP"
+    TMP_JP=""
 else
     echo "jpegtran/libjpeg already present; verifying hashes..."
 fi
