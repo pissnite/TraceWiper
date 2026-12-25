@@ -108,7 +108,7 @@ def test_appimage_version_and_self_test() -> None:
     assert os.access(APPIMAGE, os.X_OK)
     version = _run([APPIMAGE, "--appimage-extract-and-run", "--version"], timeout=90)
     assert version.returncode == 0, version.stdout
-    assert "TraceWiper 1.0.2" in version.stdout
+    assert "TraceWiper 1.0.3" in version.stdout
 
     proc = _run([APPIMAGE, "--appimage-extract-and-run", "--self-test", str(demo)], timeout=240)
     assert proc.returncode == 0, proc.stdout
@@ -271,3 +271,15 @@ def test_protocol_whitelist_default_is_strict() -> None:
 
     assert tools.DEFAULT_PROTOCOL_WHITELIST == "file,crypto,data"
     assert inspect.signature(tools.run_ffmpeg).parameters["protocol_whitelist"].default == "file,crypto,data"
+
+
+def test_source_gui_launch_via_env_smoke_without_cli_flag() -> None:
+    # Regression: normal launch evaluates env_value("TRACEWIPER_SMOKE_TEST")
+    # outside --smoke-test short-circuiting; it must be importable at module scope.
+    proc = _run(
+        [sys.executable, "app.py"],
+        env={"QT_QPA_PLATFORM": "offscreen", "TRACEWIPER_SMOKE_TEST": "1"},
+        timeout=90,
+    )
+    assert proc.returncode == 0, proc.stdout
+    assert "NameError" not in proc.stdout

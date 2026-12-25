@@ -213,14 +213,14 @@ Diagnostics: `./dist/TraceWiper-x86_64.AppImage --version`, `--self-test [video]
 
 ### Tests
 
-Latest full local run (v1.0.2, portable Python 3.13 environment with PySide6-Essentials, bundled FFmpeg n9.1 and built AppImage, with `TRACEWIPER_DEMO_MOV` supplied): **151 passed, 1 skipped** (DNG sample optional).
+Latest full local run (v1.0.3, portable Python 3.13 environment with PySide6-Essentials, bundled FFmpeg n9.1 and built AppImage, with `TRACEWIPER_DEMO_MOV` supplied): **152 passed, 1 skipped** (DNG sample optional).
 
 Reproducible synthetic-only counts (optional-fixture tests skip automatically when the variables are unset or the files are missing):
 
-- Local checkout with vendor tools and AppImage built, no demo clip: **145 passed, 7 skipped**
-- Public CI `test` job (no vendor tools or AppImage in that job): **141 passed, 11 skipped**
-- Public CI release job pre-build run (excluding packaging tests, before vendor fetch): **135 passed, 6 skipped**
-- Public CI AppImage job packaging tests after build: **8 passed, 3 skipped** (demo-dependent tests skipped)
+- Local checkout with vendor tools and AppImage built, no demo clip: **146 passed, 7 skipped**
+- Public CI `test` job (no vendor tools or AppImage in that job): **142 passed, 11 skipped**
+- Public CI release job pre-build run (excluding packaging tests, before vendor fetch): **136 passed, 6 skipped**
+- Public CI AppImage job packaging tests after build: **9 passed, 3 skipped** (demo-dependent tests skipped)
 
 Coverage includes all image formats and EXIF orientations, extended owner/serial/lens EXIF, CMYK JPEGs and adversarial/noncanonical/duplicate APP14 payloads, non-structural JPEG marker stripping, leading/trailing JPEG data, filesystem xattrs and xattr-error fail-closed behavior, oversized sparse inputs and multi-frame memory budgets, atomic/inode-validated publication fallback and permission preservation, stale workdir sweep, inspector fail-closed sentinel, source inode re-check, RAW/DNG decoding and metadata removal, APNG/animated WebP/GIF, multi-page TIFF, AVIF/HEIC structural box audit, malformed/truncated WebP RIFF rejection, a video format matrix (MOV/MP4/MKV/WebM/AVI/OGV/FLV/TS/WMV/MXF/HEVC/ProRes), fail-closed raw MP4 box audits including fragmented `moof`/`traf` and custom/malformed boxes, input budget and stream validation, audio re-encode verification, FFmpeg timeout/process-group kill regression, structural lossless fallbacks, XMP-only orientation, truncated JPEGs, GIF structural trailing-data checks, bounded PNG text decompression, random marker bytes in mdat (no false positives), Help metadata-policy dialog, folder scan symlink/cap reporting, double-click output opening, the Qt GUI offscreen, lock/ImageMath checks, demo-free self-test, glibc baseline checking, and the built AppImage.
 

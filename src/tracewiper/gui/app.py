@@ -12,6 +12,7 @@ from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import QApplication
 
 from .. import APP_ID, APP_NAME, __version__
+from ..core.tools import env_value
 from .main_window import MainWindow
 from .resources import resource_path
 from .theme import apply_theme
@@ -22,7 +23,7 @@ def _run_self_test(extra_paths: list[str]) -> int:
     from PIL import Image, PngImagePlugin
 
     from ..core import clean_image, clean_video, convert_video
-    from ..core.tools import DEFAULT_PROTOCOL_WHITELIST, env_value, ffmpeg_path, ffprobe_path, run_ffmpeg
+    from ..core.tools import DEFAULT_PROTOCOL_WHITELIST, ffmpeg_path, ffprobe_path, run_ffmpeg
 
     print(f"{APP_NAME} {__version__} self-test")
     try:
