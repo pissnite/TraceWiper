@@ -1,0 +1,14 @@
+#!/bin/sh
+# AppImage entry point for TraceWiper.
+set -eu
+
+if [ -z "${APPDIR:-}" ]; then
+    APPDIR="$(cd "$(dirname "$0")" && pwd)"
+fi
+export APPDIR
+
+# Bundled helpers live in _internal/bin (FFmpeg, FFprobe, jpegtran + libjpeg).
+export PATH="$APPDIR/usr/bin:$APPDIR/usr/bin/_internal/bin:$PATH"
+export LD_LIBRARY_PATH="$APPDIR/usr/bin/_internal:$APPDIR/usr/bin/_internal/bin:$APPDIR/usr/bin/_internal/lib:$APPDIR/usr/lib:${LD_LIBRARY_PATH:-}"
+
+exec "$APPDIR/usr/bin/tracewiper" "$@"

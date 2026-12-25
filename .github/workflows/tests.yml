@@ -1,0 +1,68 @@
+name: tests
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: "3.13"
+      - name: Install system tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg libjpeg-turbo-progs libegl1 libxkbcommon0 libxkbcommon-x11-0 libxcb-cursor0
+      - name: Install hash-locked Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install --require-hashes -r requirements.lock
+      - name: Run tests (offscreen Qt)
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: python -m pytest -q
+
+  appimage:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y curl xz-utils binutils libegl1 libxkbcommon0 libxkbcommon-x11-0 libxcb-cursor0
+      - name: Set up pinned portable build environment
+        run: ./scripts/setup_portable_build.sh
+      - name: Fetch pinned vendor tools and FFmpeg source
+        run: |
+          ./scripts/fetch_vendor.sh
+          ./scripts/fetch_ffmpeg_source.sh dist
+      - name: Build AppImage
+        run: ./packaging/build_appimage.sh
+      - name: Verify bundled glibc baseline (<= 2.34)
+        run: python3 ./scripts/check_glibc_max.py build/TraceWiper.AppDir 2.34
+      - name: Self-test and smoke test AppImage
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          ./dist/TraceWiper-x86_64.AppImage --appimage-extract-and-run --version
+          ./dist/TraceWiper-x86_64.AppImage --appimage-extract-and-run --self-test
+          ./dist/TraceWiper-x86_64.AppImage --appimage-extract-and-run --smoke-test
+          .venv-portable/bin/python -m pytest -q tests/test_packaging.py
+      - name: Create checksums
+        run: |
+          cd dist
+          sha256sum TraceWiper-x86_64.AppImage ffmpeg-n9.1-60-g6e8d120833.tar.gz > SHA256SUMS
+          cat SHA256SUMS
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: tracewiper-appimage
+          path: |
+            dist/TraceWiper-x86_64.AppImage
+            dist/SHA256SUMS
+            dist/ffmpeg-n9.1-60-g6e8d120833.tar.gz

@@ -1,0 +1,159 @@
+name: release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+
+jobs:
+  build-and-release:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          fetch-depth: 0
+      - name: Install build and test tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg libjpeg-turbo-progs curl xz-utils binutils libegl1 libxkbcommon0 libxkbcommon-x11-0 libxcb-cursor0
+      - name: Set up pinned portable build environment
+        run: ./scripts/setup_portable_build.sh
+      - name: Run test suite before release
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          # Packaging tests need the AppImage; run the rest before building it.
+          .venv-portable/bin/python -m pytest -q --ignore=tests/test_packaging.py
+      - name: Fetch pinned vendor tools and FFmpeg source
+        run: |
+          ./scripts/fetch_vendor.sh
+          ./scripts/fetch_ffmpeg_source.sh dist
+      - name: Build AppImage
+        run: ./packaging/build_appimage.sh
+      - name: Verify bundled glibc baseline (<= 2.34)
+        run: python3 ./scripts/check_glibc_max.py build/TraceWiper.AppDir 2.34
+      - name: Self-test and smoke test AppImage
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          version="$(./dist/TraceWiper-x86_64.AppImage --appimage-extract-and-run --version)"
+          echo "$version"
+          test "$version" = "TraceWiper ${GITHUB_REF_NAME#v}"
+          ./dist/TraceWiper-x86_64.AppImage --appimage-extract-and-run --self-test
+          ./dist/TraceWiper-x86_64.AppImage --appimage-extract-and-run --smoke-test
+          .venv-portable/bin/python -m pytest -q tests/test_packaging.py
+      - name: Create checksums and build provenance
+        run: |
+          cd dist
+          sha256sum TraceWiper-x86_64.AppImage ffmpeg-n9.1-60-g6e8d120833.tar.gz > SHA256SUMS
+          cat SHA256SUMS
+          python3 - <<'PY'
+          import datetime
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+
+          files = ["TraceWiper-x86_64.AppImage", "SHA256SUMS", "ffmpeg-n9.1-60-g6e8d120833.tar.gz"]
+          digests = {}
+          for name in files:
+              h = hashlib.sha256()
+              with open(name, "rb") as handle:
+                  for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                      h.update(chunk)
+              digests[name] = {"sha256": h.hexdigest(), "bytes": Path(name).stat().st_size}
+          provenance = {
+              "_type": "https://in-toto.io/Statement/v1",
+              "predicateType": "https://slsa.dev/provenance/v1",
+              "subject": [{"name": name, "digest": {"sha256": digests[name]["sha256"]}} for name in files],
+              "predicate": {
+                  "buildDefinition": {
+                      "buildType": "https://github.com/pissnite/TraceWiper/release-workflow@v1",
+                      "externalParameters": {
+                          "repository": os.environ["GITHUB_REPOSITORY"],
+                          "ref": os.environ["GITHUB_REF"],
+                          "commit": os.environ["GITHUB_SHA"],
+                          "workflow": os.environ["GITHUB_WORKFLOW_REF"],
+                          "workflow_run_id": os.environ["GITHUB_RUN_ID"],
+                          "workflow_run_attempt": os.environ["GITHUB_RUN_ATTEMPT"],
+                      },
+                      "resolvedDependencies": [
+                          {"uri": "git+https://github.com/" + os.environ["GITHUB_REPOSITORY"] + "@" + os.environ["GITHUB_SHA"]},
+                      ],
+                  },
+                  "runDetails": {
+                      "builder": {"id": "https://github.com/actions/runner"},
+                      "metadata": {
+                          "invocationId": os.environ["GITHUB_RUN_ID"] + "-" + os.environ["GITHUB_RUN_ATTEMPT"],
+                          "startedOn": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                      },
+                  },
+              },
+              "artifacts": digests,
+          }
+          Path("provenance.json").write_text(json.dumps(provenance, indent=2) + "\n", encoding="utf-8")
+          PY
+      - name: Attest build provenance (public repositories)
+        if: ${{ !github.event.repository.private }}
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8  # v4.2.2
+        with:
+          subject-path: dist/TraceWiper-x86_64.AppImage
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: tracewiper-release-${{ github.ref_name }}
+          path: |
+            dist/TraceWiper-x86_64.AppImage
+            dist/SHA256SUMS
+            dist/ffmpeg-n9.1-60-g6e8d120833.tar.gz
+            dist/provenance.json
+      - name: Publish GitHub release from CI-built artifacts
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TITLE="TraceWiper ${GITHUB_REF_NAME#v}"
+          NOTES_FILE="docs/release-notes/${GITHUB_REF_NAME}.md"
+          COMMON_NOTE="docs/release-notes/_download-note.md"
+          mkdir -p dist
+          if [ -f "$NOTES_FILE" ]; then
+            if grep -q "not needed to use TraceWiper" "$NOTES_FILE"; then
+              cp "$NOTES_FILE" dist/release-notes.md
+            else
+              {
+                head -n 1 "$NOTES_FILE"
+                echo
+                cat "$COMMON_NOTE"
+                echo
+                tail -n +2 "$NOTES_FILE"
+              } > dist/release-notes.md
+            fi
+            NOTES_ARGS=(--notes-file dist/release-notes.md)
+          else
+            NOTES_ARGS=(--notes "$(cat "$COMMON_NOTE")" --generate-notes)
+          fi
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" \
+              dist/TraceWiper-x86_64.AppImage \
+              dist/SHA256SUMS \
+              dist/ffmpeg-n9.1-60-g6e8d120833.tar.gz \
+              dist/provenance.json \
+              --clobber
+            if [ "$(gh release view "$GITHUB_REF_NAME" --json isDraft --jq .isDraft)" = "true" ]; then
+              gh release edit "$GITHUB_REF_NAME" --draft=false --title "$TITLE" "${NOTES_ARGS[@]}"
+            else
+              gh release edit "$GITHUB_REF_NAME" --title "$TITLE" "${NOTES_ARGS[@]}"
+            fi
+          else
+            gh release create "$GITHUB_REF_NAME" \
+              dist/TraceWiper-x86_64.AppImage \
+              dist/SHA256SUMS \
+              dist/ffmpeg-n9.1-60-g6e8d120833.tar.gz \
+              dist/provenance.json \
+              --title "$TITLE" \
+              "${NOTES_ARGS[@]}" \
+              --verify-tag
+          fi

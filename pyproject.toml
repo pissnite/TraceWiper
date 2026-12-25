@@ -1,0 +1,11 @@
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+addopts = "-ra"
+qt_api = "pyside6"
+markers = [
+    "packaging: tests that exercise the built AppImage (skipped until it exists)",
+]
+filterwarnings = [
+    "ignore::DeprecationWarning",
+]

@@ -1,0 +1,175 @@
+"""Application entry point for TraceWiper."""
+
+from __future__ import annotations
+
+import os
+import sys
+import tempfile
+from pathlib import Path
+
+from PySide6.QtCore import QTimer
+from PySide6.QtGui import QIcon
+from PySide6.QtWidgets import QApplication
+
+from .. import APP_ID, APP_NAME, __version__
+from .main_window import MainWindow
+from .resources import resource_path
+from .theme import apply_theme
+
+
+def _run_self_test(extra_paths: list[str]) -> int:
+    """Headless packaging diagnostic (used to validate the AppImage bundle)."""
+    from PIL import Image, PngImagePlugin
+
+    from ..core import clean_image, clean_video, convert_video
+    from ..core.tools import ffmpeg_path, ffprobe_path
+
+    print(f"{APP_NAME} {__version__} self-test")
+    try:
+        print("ffmpeg:", ffmpeg_path())
+        print("ffprobe:", ffprobe_path())
+    except Exception as exc:
+        print("TOOL ERROR:", exc)
+        return 1
+    try:
+        import numpy
+        import rawpy
+        import tifffile
+
+        print(
+            f"raw support: rawpy {rawpy.__version__} / LibRaw {rawpy.libraw_version} / "
+            f"numpy {numpy.__version__} / tifffile {tifffile.__version__}"
+        )
+    except Exception as exc:
+        print("RAW SELF-TEST FAILED:", exc)
+        return 1
+
+    with tempfile.TemporaryDirectory(prefix="tracewiper-selftest-") as temp:
+        work = Path(temp)
+        # PNG text metadata
+        png = Image.new("RGB", (64, 64), (20, 120, 200))
+        png_meta = PngImagePlugin.PngInfo()
+        png_meta.add_text("Author", "SelfTestCanaryPNG")
+        png_path = work / "probe.png"
+        png.save(png_path, pnginfo=png_meta)
+        result = clean_image(png_path, work / "out")
+        if not result.success or result.output is None:
+            print("PNG SELF-TEST FAILED:", result.error)
+            return 1
+        if b"SelfTestCanaryPNG" in result.output.read_bytes():
+            print("PNG SELF-TEST FAILED: canary survived")
+            return 1
+        print("image clean (PNG lossless): OK")
+
+        # JPEG with EXIF canary
+        jpg = Image.new("RGB", (64, 64), (200, 80, 40))
+        exif = Image.Exif()
+        exif[0x010F] = "SelfTestCanaryMake"
+        exif[0x0110] = "SelfTestCanaryModel"
+        jpg_path = work / "probe.jpg"
+        jpg.save(jpg_path, quality=90, exif=exif.tobytes(), comment=b"SelfTestCanaryComment")
+        result = clean_image(jpg_path, work / "out")
+        if not result.success or result.output is None:
+            print("JPEG SELF-TEST FAILED:", result.error)
+            return 1
+        raw = result.output.read_bytes()
+        if b"SelfTestCanary" in raw or b"Exif" in raw:
+            print("JPEG SELF-TEST FAILED: canary survived")
+            return 1
+        print("image clean (JPEG lossless): OK")
+
+        # Lossless rotation requires the bundled jpegtran + libjpeg.so.8.
+        rot = Image.new("RGB", (128, 96), (30, 100, 200))
+        rot_exif = Image.Exif()
+        rot_exif[0x0112] = 6
+        rot_path = work / "probe_rot.jpg"
+        rot.save(rot_path, quality=92, exif=rot_exif.tobytes())
+        result = clean_image(rot_path, work / "out")
+        if not result.success or result.method != "lossless-rotate":
+            print("JPEG ROTATION SELF-TEST FAILED:", result.error or result.method)
+            return 1
+        with Image.open(result.output) as rotated:
+            if rotated.size != (96, 128):
+                print("JPEG ROTATION SELF-TEST FAILED: wrong dimensions", rotated.size)
+                return 1
+        print("image clean (JPEG lossless rotation): OK")
+
+        # AVIF + HEIC bundles (Pillow / pillow-heif native libraries)
+        try:
+            avif_path = work / "probe.avif"
+            jpg.save(avif_path, format="AVIF", quality=80, exif=exif.tobytes())
+            result = clean_image(avif_path, work / "out")
+            if not result.success or result.output is None or b"SelfTestCanary" in result.output.read_bytes():
+                print("AVIF SELF-TEST FAILED:", result.error or "canary survived")
+                return 1
+            print("image clean (AVIF re-encode): OK")
+        except Exception as exc:
+            print("AVIF SELF-TEST FAILED:", exc)
+            return 1
+        try:
+            from pillow_heif import register_heif_opener
+
+            register_heif_opener()
+            heic_path = work / "probe.heic"
+            jpg.save(heic_path, format="HEIF", quality=80, exif=exif.tobytes())
+            result = clean_image(heic_path, work / "out")
+            if not result.success or result.output is None or b"SelfTestCanary" in result.output.read_bytes():
+                print("HEIC SELF-TEST FAILED:", result.error or "canary survived")
+                return 1
+            print("image clean (HEIC re-encode): OK")
+        except Exception as exc:
+            print("HEIC SELF-TEST FAILED:", exc)
+            return 1
+
+        for raw_path in extra_paths:
+            path = Path(raw_path)
+            if not path.is_file():
+                print("SELF-TEST FAILED: file not found:", path)
+                return 1
+            for deep, label in ((False, "lossless"), (True, "deep")):
+                result = clean_video(path, work / f"video-{label}", deep_clean=deep)
+                if not result.success or result.output is None:
+                    print(f"VIDEO SELF-TEST FAILED ({label}):", result.error)
+                    return 1
+                print(f"video clean ({label}): OK -> {result.output.name} [{result.method_label}]")
+            result = convert_video(path, work / "video-convert")
+            if not result.success or result.output is None:
+                print("VIDEO CONVERT SELF-TEST FAILED:", result.error)
+                return 1
+            print(f"video convert (MP4): OK -> {result.output.name} [{result.method_label}]")
+
+    print("SELFTEST OK")
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = list(sys.argv if argv is None else argv)
+    if "--self-test" in args:
+        extras = [arg for arg in args[1:] if not arg.startswith("-")]
+        return _run_self_test(extras)
+    if "--version" in args:
+        print(f"{APP_NAME} {__version__}")
+        return 0
+
+    smoke_test = "--smoke-test" in args or os.environ.get("TRACEWIPER_SMOKE_TEST") == "1"
+    file_args = [arg for arg in args[1:] if not arg.startswith("-")]
+
+    QApplication.setApplicationName(APP_NAME)
+    QApplication.setApplicationDisplayName(APP_NAME)
+    QApplication.setApplicationVersion(__version__)
+    QApplication.setOrganizationName(APP_NAME)
+    QApplication.setDesktopFileName(APP_ID)
+
+    app = QApplication([args[0] if args else APP_NAME])
+    app.setWindowIcon(QIcon(str(resource_path("tracewiper-512.png"))))
+    apply_theme(app)
+
+    window = MainWindow(initial_paths=file_args)
+    window.show()
+    if smoke_test:
+        QTimer.singleShot(600, app.quit)
+    return app.exec()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

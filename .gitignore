@@ -1,0 +1,21 @@
+# Python / test caches
+__pycache__/
+*.py[cod]
+.venv/
+.venv-portable/
+.python-portable/
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Local build outputs and downloaded toolchains (not part of the repo)
+build/
+dist/
+vendor/
+work/
+*.log
+*.tmp
+
+# OS
+.DS_Store
+Thumbs.db

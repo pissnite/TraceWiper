@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=TraceWiper
+GenericName=Metadata Cleaner
+Comment=Remove EXIF and video metadata and convert videos to MP4
+Exec=tracewiper %F
+Icon=tracewiper
+Terminal=false
+Categories=Utility;Graphics;AudioVideo;Security;
+MimeType=image/jpeg;image/png;image/webp;image/tiff;image/gif;image/bmp;image/avif;image/heic;image/heif;image/x-adobe-dng;image/x-dcraw;video/mp4;video/x-m4v;video/quicktime;video/3gpp;video/3gpp2;video/webm;video/x-matroska;video/x-msvideo;video/x-flv;video/x-ms-wmv;video/x-ms-asf;video/mpeg;video/mp2t;video/ogg;video/x-ogg;application/ogg;video/x-ms-vob;video/vnd.avi;video/x-divx;video/x-f4v;application/mxf;
+StartupNotify=true
+StartupWMClass=TraceWiper
