@@ -945,3 +945,46 @@ def test_video_input_budget_and_probe_validation(tmp_path: Path, monkeypatch: py
     result = clean_video(source, tmp_path / "out", deep_clean=False)
     assert not result.success
     assert "too large" in (result.error or "").lower()
+
+
+def test_terminator_nal_types_are_allowed_and_not_stripped() -> None:
+    import sys
+
+    from tracewiper.core import video_ops
+
+    assert {10, 11} <= video_ops.H264_ALLOWED_NAL_TYPES
+    assert {36, 37} <= video_ops.HEVC_ALLOWED_NAL_TYPES
+
+    def removed_types(codec: str) -> set[int]:
+        args = video_ops._stream_copy_video_args(codec)
+        bsf = args[-1]
+        return {int(part) for part in bsf.split("remove_types=", 1)[1].split("|") if part}
+
+    assert not ({10, 11} & removed_types("h264"))
+    assert not ({36, 37} & removed_types("hevc"))
+
+    h264_ok = (
+        "import sys; sys.stdout.buffer.write("
+        "b'\\x00\\x00\\x01\\x0a\\x80\\x00\\x00\\x01\\x0b\\x80')"
+    )
+    hevc_ok = (
+        "import sys; sys.stdout.buffer.write("
+        "b'\\x00\\x00\\x01\\x48\\x01\\x00\\x00\\x01\\x4a\\x01')"
+    )
+    h264_bad = "import sys; sys.stdout.buffer.write(b'\\x00\\x00\\x01\\x06\\x80')"
+    assert video_ops._scan_annexb_stream([sys.executable, "-c", h264_ok], "h264") is False
+    assert video_ops._scan_annexb_stream([sys.executable, "-c", hevc_ok], "hevc") is False
+    assert video_ops._scan_annexb_stream([sys.executable, "-c", h264_bad], "h264") is True
+
+
+def test_run_attempt_refuses_symlink_temp_output(tmp_path: Path) -> None:
+    from tracewiper.core import video_ops
+
+    target = tmp_path / "target.txt"
+    target.write_text("safe")
+    link = tmp_path / "output.mp4"
+    link.symlink_to(target)
+    ok, canceled, error = video_ops._run_attempt(["-version", str(link)], link, None)
+    assert not ok and not canceled
+    assert "safely" in error
+    assert target.read_text() == "safe"

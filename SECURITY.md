@@ -19,11 +19,14 @@ not write logs or telemetry, and never modifies originals.
   privileges: there is no seccomp/bubblewrap sandbox yet, so a memory-safety bug
   in a bundled native parser has the same impact as any local media-player bug.
 - **Outputs:** written to 0600 files inside a 0700 private temporary directory
-  in the destination directory, verified before publish, then published without
-  overwriting. Publication uses an atomic hard link when supported, otherwise a
-  private copy staged in the destination filesystem and published with
-  atomic `renameat2(RENAME_NOREPLACE)`. Filesystems supporting neither fail
-  closed instead of publishing a non-atomic partial file. Output permissions
+  in the destination directory anchored by an open directory descriptor
+  (`/proc/self/fd/N`), verified before publish, then published without
+  overwriting. Temp writes use `O_NOFOLLOW` or an inherited output file
+  descriptor passed to FFmpeg (`/proc/self/fd/N`), so a symlink planted at the
+  temp path is never followed. Publication uses an atomic hard link when
+  supported, otherwise a private copy staged in the destination filesystem and
+  published with atomic `renameat2(RENAME_NOREPLACE)`. Filesystems supporting
+  neither fail closed instead of publishing a non-atomic partial file. Output permissions
   are never wider than the source file and the process umask (falling back to
   0600). Group/world-writable destination directories without the sticky bit
   are refused. Stale `.tracewiper-*` work directories are swept at the start of
@@ -32,7 +35,10 @@ not write logs or telemetry, and never modifies originals.
   `libav*.so*` shared libraries) and jpegtran are used; `TRACEWIPER_*`
   environment overrides are ignored and `AppRun` clears `LD_PRELOAD`,
   `PYTHONPATH`, `PYTHONHOME`, and caller-supplied `APPDIR`/`PATH`/
-  `LD_LIBRARY_PATH` overrides.
+  `LD_LIBRARY_PATH` overrides. Production FFmpeg runs use the strict
+  `file,crypto,data` protocol whitelist; the self-test's `lavfi` override is
+  confined to synthesizing its probe clip, and a separate real-file probe
+  asserts the strict production default.
 - **Not a forensic wipe:** filesystem journals, thumbnails, recent-file lists,
   cloud sync versions and invisible pixel watermarks are outside its scope.
 
@@ -56,8 +62,9 @@ is not a universal anonymity guarantee.
   recursive `moof`/`traf` fragments, stsd/sample-entry/hdlr/ftyp validation,
   malformed/truncated/unknown boxes, compressor-name stripping verification,
   and depth/size/deadline limits), AAC audio codec check after fresh audio
-  re-encoding, and filesystem xattrs. Stream language tags are validated and
-  normalized to `und`.
+  re-encoding, and filesystem xattrs. Legitimate H.264 EOS/EOSTREAM (types
+  10/11) and HEVC EOS/EOB (types 36/37) terminator NALs are preserved as
+  structural. Stream language tags are validated and normalized to `und`.
 - **Audio:** AAC/AC-3/E-AC-3 in-band metadata (for example AAC fill elements,
   AC-3 `addbsi`, E-AC-3 EMDF) is not structurally audited. TraceWiper therefore
   never copies audio: lossless-video and smart-conversion modes copy only an
@@ -84,25 +91,32 @@ is not a universal anonymity guarantee.
   SHA-256 hash.
 - `scripts/setup_portable_build.sh` pins the python-build-standalone archive and
   installs `requirements.lock` (generated with Python 3.13) with
-  `--only-binary :all:` and `--require-hashes`. The resulting AppImage targets
+  `--only-binary :all:` and `--require-hashes`. Default image budgets are 256 MB
+  compressed input / 512 MB output and 100 megapixels total; source builds can
+  raise the byte limits with `TRACEWIPER_MAX_IMAGE_INPUT_MB` /
+  `TRACEWIPER_MAX_IMAGE_OUTPUT_MB`. The resulting AppImage targets
   `GLIBC_2.34` or newer; CI extracts the shipped AppImage and verifies its ELF
   symbol baseline (the checker fails closed if objdump or required files are
   missing).
 - CI pins GitHub Actions to reviewed commit SHAs and uses least-privilege jobs:
   the release workflow separates build, attestation and publish jobs, sets
   `persist-credentials: false`, enforces concurrency, refuses to overwrite an
-  existing release, uploads to a draft, re-downloads and verifies checksums and
-  provenance before publishing, and records vendor license hashes in
-  `provenance.json`. Public repositories also get a GitHub artifact
-  attestation. Tags/release artifacts are not GPG/minisign signed by the
-  maintainer.
+  existing release, uploads to a draft, re-downloads and verifies checksums,
+  provenance and Sigstore bundles before publishing, and records vendor license
+  hashes in `provenance.json`. Public repositories also get a GitHub artifact
+  attestation. The `release` environment requires reviewer approval and tag
+  protection rulesets block tag deletion/update. The AppImage, `SHA256SUMS` and
+  `provenance.json` are keyless-signed with Sigstore/cosign (OIDC) and the
+  `.sigstore.json` bundles are attached to the release; verify with
+  `cosign verify-blob --bundle ... --certificate-identity-regexp ...`.
 - `.github/dependabot.yml` tracks pip and GitHub Actions updates, and a scheduled
-  `.github/workflows/security.yml` runs `pip-audit -r requirements.lock` and
-  fails on findings. Pillow 13.0.0 is affected by CVE-2026-137940 in `ImageMath`
-  divide/modulo; TraceWiper does not import `ImageMath` (enforced by a source
-  regression test and the frozen self-test's `sys.modules` check), so that one
-  accepted advisory is explicitly ignored in the audit command and any other
-  finding fails the job.
+  `.github/workflows/security.yml` installs hash-locked `pip-audit` from
+  `requirements-audit.lock`, first runs `scripts/check_no_imagemath.py` (AST
+  guard failing if any source imports `PIL.ImageMath`), and then runs
+  `pip-audit -r requirements.lock`. Pillow 13.0.0 is affected by
+  CVE-2026-137940 in `ImageMath` divide/modulo; that advisory is suppressed only
+  while the source guard passes, and any other finding fails the job. The guard
+  is also a regression test and the frozen self-test checks `sys.modules`.
 
 ## Known limits
 

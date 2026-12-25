@@ -263,8 +263,8 @@ def _kill_group(proc: subprocess.Popen) -> None:
             continue
 
 
-H264_ALLOWED_NAL_TYPES = set(range(1, 6)) | {7, 8, 9}
-HEVC_ALLOWED_NAL_TYPES = set(range(0, 36))
+H264_ALLOWED_NAL_TYPES = set(range(1, 6)) | {7, 8, 9, 10, 11}
+HEVC_ALLOWED_NAL_TYPES = set(range(0, 36)) | {36, 37}
 
 
 def _scan_annexb_stream(
@@ -275,7 +275,7 @@ def _scan_annexb_stream(
 ) -> bool | None:
     """Return True if SEI/filler/unsupported NAL units are present, False if none.
 
-    Only VCL, SPS, PPS, VPS and AUD NAL types are considered structural.
+    VCL, SPS, PPS, VPS, AUD and EOS/EOB terminator NAL types are structural.
     """
     try:
         proc = subprocess.Popen(
@@ -1093,7 +1093,7 @@ def _stream_copy_video_args(vcodec: str) -> list[str]:
         remove = "|".join(str(t) for t in range(6, 32) if t not in H264_ALLOWED_NAL_TYPES)
         return ["-c:v", "copy", "-bsf:v", f"filter_units=remove_types={remove}"]
     if vcodec == "hevc":
-        remove = "|".join(str(t) for t in range(36, 64))
+        remove = "|".join(str(t) for t in range(36, 64) if t not in HEVC_ALLOWED_NAL_TYPES)
         return ["-c:v", "copy", "-bsf:v", f"filter_units=remove_types={remove}"]
     return ["-c:v", "copy"]
 
@@ -1226,7 +1226,11 @@ def _smart_convert_args(source: Path, tmp_out: Path, probe: dict[str, Any]) -> t
 def _make_temp_in(workdir: Path, suffix: str) -> Path:
     """Create an empty 0600 output file inside a private work directory."""
     tmp_path = workdir / f"output{suffix}"
-    fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    fd = os.open(
+        tmp_path,
+        os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+        0o600,
+    )
     try:
         os.fchmod(fd, 0o600)
     finally:
@@ -1361,8 +1365,44 @@ def _run_attempt(
     timeout: float | None = None,
     output_budget: int | None = None,
 ) -> tuple[bool, bool, str]:
-    """Run FFmpeg; return (ok, canceled, error)."""
-    rc, stderr, canceled = run_ffmpeg(args, cancel_event=cancel_event, timeout=timeout)
+    """Run FFmpeg; return (ok, canceled, error).
+
+    The output is handed to FFmpeg as an inherited open file descriptor
+    (``/proc/self/fd/N``) so a symlink planted at the temp path can never
+    redirect FFmpeg's write to another file.
+    """
+    fd: int | None = None
+    try:
+        fd = os.open(tmp_path, os.O_RDWR | os.O_NOFOLLOW)
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return False, False, "Temporary output is not a regular file."
+        muxer = {
+            ".mp4": "mp4",
+            ".m4v": "mp4",
+            ".mov": "mov",
+            ".qt": "mov",
+            ".3gp": "3gp",
+            ".3g2": "3g2",
+        }.get(tmp_path.suffix.lower(), "mp4")
+        run_args = list(args[:-1])
+        if "-f" not in run_args:
+            run_args += ["-f", muxer]
+        run_args.append(f"/proc/self/fd/{fd}")
+        rc, stderr, canceled = run_ffmpeg(
+            run_args,
+            cancel_event=cancel_event,
+            timeout=timeout,
+            pass_fds=(fd,),
+        )
+    except OSError as exc:
+        return False, False, f"Could not open temporary output safely: {exc}"
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
     if canceled:
         tmp_path.unlink(missing_ok=True)
         return False, True, "Cancelled."

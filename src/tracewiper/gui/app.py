@@ -22,7 +22,7 @@ def _run_self_test(extra_paths: list[str]) -> int:
     from PIL import Image, PngImagePlugin
 
     from ..core import clean_image, clean_video, convert_video
-    from ..core.tools import env_value, ffmpeg_path, ffprobe_path, run_ffmpeg
+    from ..core.tools import DEFAULT_PROTOCOL_WHITELIST, env_value, ffmpeg_path, ffprobe_path, run_ffmpeg
 
     print(f"{APP_NAME} {__version__} self-test")
     try:
@@ -31,6 +31,10 @@ def _run_self_test(extra_paths: list[str]) -> int:
     except Exception as exc:
         print("TOOL ERROR:", exc)
         return 1
+    if DEFAULT_PROTOCOL_WHITELIST != "file,crypto,data":
+        print("SELF-TEST FAILED: production protocol whitelist changed:", DEFAULT_PROTOCOL_WHITELIST)
+        return 1
+    print("production protocol whitelist: file,crypto,data")
     try:
         import numpy
         import rawpy
@@ -132,6 +136,8 @@ def _run_self_test(extra_paths: list[str]) -> int:
         else:
             # Always execute the bundled ffmpeg/ffprobe so release self-tests
             # exercise the real video pipeline even without a demo clip.
+            # lavfi is only for synthesizing this probe clip; every cleaning and
+            # conversion step below uses the strict production default whitelist.
             probe_video = work / "probe_selftest.mp4"
             rc, err, canceled = run_ffmpeg(
                 [
@@ -146,6 +152,16 @@ def _run_self_test(extra_paths: list[str]) -> int:
             if canceled or rc != 0 or not probe_video.is_file():
                 print("VIDEO SELF-TEST FAILED: could not generate probe clip:", err)
                 return 1
+            # Explicitly exercise a real file input under the strict default
+            # whitelist (no lavfi override) before the full pipeline tests.
+            rc, err, canceled = run_ffmpeg(
+                ["-i", str(probe_video), "-f", "null", "-"],
+                timeout=30,
+            )
+            if canceled or rc != 0:
+                print("VIDEO SELF-TEST FAILED: strict file whitelist probe:", err)
+                return 1
+            print("video file probe (strict protocol whitelist): OK")
             video_paths.append(probe_video)
 
         for path in video_paths:

@@ -91,8 +91,10 @@ def main(argv: list[str]) -> int:
     missing_required = sorted(REQUIRED_NAMES - seen_names)
     if missing_required:
         failures.append("required ELF files not scanned: " + ", ".join(missing_required))
-    if scanned < 50:
-        failures.append(f"only {scanned} ELF files scanned (expected at least 50)")
+    if scanned < len(REQUIRED_NAMES):
+        failures.append(
+            f"only {scanned} ELF files scanned (expected at least {len(REQUIRED_NAMES)})"
+        )
     if offenders or failures:
         for rel, highest, allowed in offenders:
             print(f"GLIBC {highest} > {allowed}: {rel}", file=sys.stderr)

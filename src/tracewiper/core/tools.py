@@ -235,16 +235,28 @@ def run_process(
     timeout: float | None = None,
     stdin_path: Path | None = None,
     stdout_path: Path | None = None,
+    pass_fds: tuple[int, ...] = (),
 ) -> tuple[int, str, bool]:
     """Run a subprocess, returning ``(returncode, stderr, canceled)``.
 
     Helpers run in their own session/process group with rlimits and a minimal
     environment. Stderr is capped to its last 64 KiB via a temporary file.
+    File paths are opened with O_NOFOLLOW so a planted symlink is never followed.
     """
-    stdin_handle = open(stdin_path, "rb") if stdin_path is not None else None
-    stdout_handle = open(stdout_path, "wb") if stdout_path is not None else None
+    stdin_handle = None
+    stdout_handle = None
     stderr_file = tempfile.TemporaryFile()
     try:
+        if stdin_path is not None:
+            fd_in = os.open(stdin_path, os.O_RDONLY | os.O_NOFOLLOW)
+            stdin_handle = os.fdopen(fd_in, "rb")
+        if stdout_path is not None:
+            fd_out = os.open(
+                stdout_path,
+                os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW,
+                0o600,
+            )
+            stdout_handle = os.fdopen(fd_out, "wb")
         try:
             proc = subprocess.Popen(
                 list(cmd),
@@ -253,6 +265,7 @@ def run_process(
                 stderr=stderr_file,
                 start_new_session=True,
                 env=_child_env(),
+                pass_fds=pass_fds,
             )
         except OSError as exc:
             raise ToolError(f"Could not start '{cmd[0]}': {exc}") from exc
@@ -300,12 +313,16 @@ def file_input_options(path: str | Path) -> list[str]:
     return []
 
 
+DEFAULT_PROTOCOL_WHITELIST = "file,crypto,data"
+
+
 def run_ffmpeg(
     args: Sequence[str],
     *,
     cancel_event: threading.Event | None = None,
     timeout: float | None = None,
-    protocol_whitelist: str = "file,crypto,data",
+    protocol_whitelist: str = DEFAULT_PROTOCOL_WHITELIST,
+    pass_fds: tuple[int, ...] = (),
 ) -> tuple[int, str, bool]:
     ffmpeg = ffmpeg_path()
     extra: list[str] = []
@@ -327,7 +344,12 @@ def run_ffmpeg(
         *extra,
         *args,
     ]
-    return run_process(cmd, cancel_event=cancel_event, timeout=timeout)
+    return run_process(
+        cmd,
+        cancel_event=cancel_event,
+        timeout=timeout,
+        pass_fds=pass_fds,
+    )
 
 
 def run_ffprobe_json(

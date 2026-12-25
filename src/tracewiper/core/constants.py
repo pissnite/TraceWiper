@@ -13,6 +13,7 @@ import tempfile
 import threading
 import time
 from pathlib import Path
+from typing import BinaryIO
 
 from .models import MediaKind
 
@@ -153,13 +154,25 @@ def _current_umask() -> int:
 
 
 _ACTIVE_WORKDIRS: set[Path] = set()
+_WORKDIR_FDS: dict[Path, tuple[Path, int]] = {}
 _ACTIVE_WORKDIRS_LOCK = threading.Lock()
+
+
+def _close_fd(fd: int) -> None:
+    try:
+        os.close(fd)
+    except OSError:
+        pass
 
 
 def _cleanup_active_workdirs() -> None:
     with _ACTIVE_WORKDIRS_LOCK:
         workdirs = list(_ACTIVE_WORKDIRS)
+        fds = list(_WORKDIR_FDS.values())
         _ACTIVE_WORKDIRS.clear()
+        _WORKDIR_FDS.clear()
+    for _exposed, real, fd in fds:
+        _close_fd(fd)
     for workdir in workdirs:
         shutil.rmtree(workdir, ignore_errors=True)
 
@@ -218,16 +231,29 @@ def sweep_stale_workdirs(dest_dir: Path) -> None:
 
 def cleanup_workdir(workdir: Path) -> None:
     """Remove a workdir and stop tracking it for atexit cleanup."""
+    key = Path(workdir)
     with _ACTIVE_WORKDIRS_LOCK:
-        _ACTIVE_WORKDIRS.discard(Path(workdir))
-    shutil.rmtree(workdir, ignore_errors=True)
+        entry = _WORKDIR_FDS.pop(key, None)
+        if entry is not None:
+            _exposed, _real, fd = entry
+            _ACTIVE_WORKDIRS.discard(_real)
+    if entry is not None:
+        _exposed, real, fd = entry
+        _close_fd(fd)
+        shutil.rmtree(real, ignore_errors=True)
+    else:
+        with _ACTIVE_WORKDIRS_LOCK:
+            _ACTIVE_WORKDIRS.discard(key)
+        shutil.rmtree(key, ignore_errors=True)
 
 
 def create_private_workdir(dest_dir: Path) -> Path:
     """Create a 0700 temporary work directory inside ``dest_dir``.
 
-    Group/world-writable destination directories without the sticky bit are
-    refused because a local attacker could rename the workdir entry away.
+    The returned path goes through an open directory descriptor
+    (``/proc/self/fd/N``) so a local attacker cannot rename the workdir entry
+    in the destination directory and substitute a symlink. Group/world-writable
+    destination directories without the sticky bit are refused outright.
     """
     dest_dir = Path(dest_dir)
     try:
@@ -240,14 +266,45 @@ def create_private_workdir(dest_dir: Path) -> Path:
             "Choose a private output folder."
         )
     sweep_stale_workdirs(dest_dir)
-    workdir = Path(tempfile.mkdtemp(prefix=".tracewiper-", dir=str(dest_dir)))
+    real = Path(tempfile.mkdtemp(prefix=".tracewiper-", dir=str(dest_dir)))
     try:
-        os.chmod(workdir, 0o700)
+        os.chmod(real, 0o700)
+        fd = os.open(real, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     except OSError:
-        pass
+        shutil.rmtree(real, ignore_errors=True)
+        raise
+    exposed = Path(f"/proc/self/fd/{fd}")
+    if not exposed.is_dir():
+        _close_fd(fd)
+        shutil.rmtree(real, ignore_errors=True)
+        raise OSError("Could not anchor the private work directory via /proc/self/fd.")
     with _ACTIVE_WORKDIRS_LOCK:
-        _ACTIVE_WORKDIRS.add(workdir)
-    return workdir
+        _ACTIVE_WORKDIRS.add(real)
+        _WORKDIR_FDS[exposed] = (exposed, real, fd)
+    return exposed
+
+
+def open_temp_output(tmp_path: Path) -> BinaryIO:
+    """Open an existing temp output without following symlinks."""
+    fd = os.open(tmp_path, os.O_RDWR | os.O_TRUNC | os.O_NOFOLLOW)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError("Temporary output is not a regular file.")
+        try:
+            os.fchmod(fd, 0o600)
+        except OSError:
+            pass
+    except BaseException:
+        _close_fd(fd)
+        raise
+    return os.fdopen(fd, "w+b")
+
+
+def write_temp_bytes(tmp_path: Path, data: bytes) -> None:
+    """Write bytes to an existing temp output without following symlinks."""
+    with open_temp_output(tmp_path) as handle:
+        handle.write(data)
 
 
 _RENAME_NOREPLACE = 1

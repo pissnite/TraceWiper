@@ -1201,7 +1201,9 @@ class MainWindow(QMainWindow):
             "<b>Safety</b><br>"
             "Originals are never overwritten. Outputs get <i>_clean</i> or <i>_converted</i> suffixes (with _2, _3... "
             "on collisions) and are verified against the documented checks before they are reported as clean. If "
-            "verification fails, the output is deleted. No logs, no telemetry, no network calls."
+            "verification fails, the output is deleted. Default image limits are 256 MB input, 512 MB output and "
+            "100 megapixels total; source builds can raise the byte limits with TRACEWIPER_MAX_IMAGE_INPUT_MB and "
+            "TRACEWIPER_MAX_IMAGE_OUTPUT_MB. No logs, no telemetry, no network calls."
         )
         box = QMessageBox(self)
         box.setWindowTitle("How TraceWiper works")

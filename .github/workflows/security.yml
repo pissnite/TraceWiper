@@ -7,8 +7,11 @@ on:
   push:
     paths:
       - requirements.lock
+      - requirements-audit.lock
+      - requirements-audit.in
       - requirements.txt
       - requirements-dev.txt
+      - scripts/check_no_imagemath.py
       - .github/workflows/security.yml
 
 permissions:
@@ -24,13 +27,14 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         with:
           python-version: "3.13"
-      - name: Install pinned pip-audit
+      - name: Reject PIL.ImageMath imports
+        run: python scripts/check_no_imagemath.py
+      - name: Install hash-locked pip-audit
         env:
           PIP_DISABLE_PIP_VERSION_CHECK: "1"
-        run: "python -m pip install --only-binary :all: --index-url https://pypi.org/simple pip-audit==2.10.1"
+        run: "python -m pip install --only-binary :all: --index-url https://pypi.org/simple --require-hashes -r requirements-audit.lock"
       - name: Audit hash-locked dependencies
-        # CVE-2026-137940 is in Pillow's ImageMath module, which TraceWiper never
-        # imports (enforced by a source test and the frozen self-test). Any other
-        # finding fails the job.
+        # The guard step above enforces that TraceWiper never imports ImageMath.
+        # CVE-2026-137940 is confined to that module in Pillow 13.0.0, so it is
+        # suppressed only while the source guard passes; any other finding fails.
         run: "python -m pip_audit -r requirements.lock --strict --ignore-vuln CVE-2026-137940"
-

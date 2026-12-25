@@ -25,7 +25,9 @@ from .constants import (
     RAW_EXTENSIONS,
     cleanup_workdir,
     create_private_workdir,
+    open_temp_output,
     publish_output,
+    write_temp_bytes,
 )
 from .models import Action, MediaKind, ProcessResult, VerificationReport
 from .tools import env_value, filesystem_metadata_audit, jpegtran_path, run_process
@@ -52,8 +54,8 @@ def _env_mb(name: str, default_mb: int, *, max_mb: int) -> int:
 
 
 # Whole-file byte budgets prevent compressed/sparse files from exhausting RAM.
-MAX_IMAGE_INPUT_BYTES = _env_mb("TRACEWIPER_MAX_IMAGE_INPUT_MB", 128, max_mb=4096)
-MAX_IMAGE_OUTPUT_BYTES = _env_mb("TRACEWIPER_MAX_IMAGE_OUTPUT_MB", 256, max_mb=4096)
+MAX_IMAGE_INPUT_BYTES = _env_mb("TRACEWIPER_MAX_IMAGE_INPUT_MB", 256, max_mb=4096)
+MAX_IMAGE_OUTPUT_BYTES = _env_mb("TRACEWIPER_MAX_IMAGE_OUTPUT_MB", 512, max_mb=4096)
 # Decoded pixel/memory budgets account for frame copies and RGBA conversion.
 MAX_MULTIFRAME_PIXELS = 100_000_000
 MAX_FRAMES = 4096
@@ -949,9 +951,10 @@ def _clean_raw_to_jpeg(source: Path, tmp_out: Path, *, data: bytes | None = None
     if getattr(rgb, "ndim", 0) != 3 or rgb.shape[2] != 3:
         raise ImageCleanError("RAW decoder returned an unsupported image layout.")
     image = Image.fromarray(np.ascontiguousarray(rgb))
-    image.save(tmp_out, format="JPEG", quality=95, optimize=True, subsampling=0)
+    with open_temp_output(tmp_out) as handle:
+        image.save(handle, format="JPEG", quality=95, optimize=True, subsampling=0)
     # Pillow adds a JFIF APP0 segment; strip it so the JPEG has no APP/COM markers.
-    tmp_out.write_bytes(_strip_jpeg_bytes(tmp_out.read_bytes()))
+    write_temp_bytes(tmp_out, _strip_jpeg_bytes(tmp_out.read_bytes()))
 
 
 def _pillow_clean_to(source: Path | bytes, tmp_out: Path, fmt: str, *, force_rgba: bool = False, orientation_override: int | None = None) -> None:
@@ -981,80 +984,81 @@ def _pillow_clean_to(source: Path | bytes, tmp_out: Path, fmt: str, *, force_rgb
 
     first = frames[0]
     rest = frames[1:]
-    if fmt == "JPEG":
-        first.save(tmp_out, format="JPEG", quality=95, optimize=True, subsampling=0)
-    elif fmt == "PNG":
-        if rest:
-            first.save(
-                tmp_out,
-                format="PNG",
-                save_all=True,
-                append_images=rest,
-                duration=durations,
-                loop=loop,
-                disposal=1,
-            )
+    with open_temp_output(tmp_out) as handle:
+        if fmt == "JPEG":
+            first.save(handle, format="JPEG", quality=95, optimize=True, subsampling=0)
+        elif fmt == "PNG":
+            if rest:
+                first.save(
+                    handle,
+                    format="PNG",
+                    save_all=True,
+                    append_images=rest,
+                    duration=durations,
+                    loop=loop,
+                    disposal=1,
+                )
+            else:
+                first.save(handle, format="PNG", optimize=False)
+        elif fmt == "WEBP":
+            if rest:
+                first.save(
+                    handle,
+                    format="WEBP",
+                    save_all=True,
+                    append_images=rest,
+                    lossless=True,
+                    quality=100,
+                    method=4,
+                    duration=durations,
+                    loop=loop,
+                )
+            else:
+                first.save(handle, format="WEBP", lossless=True, quality=100, method=6)
+        elif fmt == "TIFF":
+            converted: list[Image.Image] = []
+            for frame in frames:
+                if frame.mode in ("P", "CMYK", "YCbCr", "PA"):
+                    frame = frame.convert("RGBA" if frame.mode in ("P", "PA") else "RGB")
+                converted.append(frame)
+            compression = "group4" if converted[0].mode == "1" else "tiff_lzw"
+            if rest:
+                converted[0].save(
+                    handle,
+                    format="TIFF",
+                    save_all=True,
+                    append_images=converted[1:],
+                    compression=compression,
+                    tiffinfo={},
+                )
+            else:
+                converted[0].save(handle, format="TIFF", compression=compression, tiffinfo={})
+        elif fmt == "BMP":
+            frame = first
+            if frame.mode not in ("1", "L", "P", "RGB", "RGBA"):
+                frame = frame.convert("RGBA" if "A" in frame.mode else "RGB")
+            frame.save(handle, format="BMP")
+        elif fmt == "GIF":
+            gif_frames = [f.convert("RGBA") if f.mode != "RGBA" else f for f in frames]
+            if len(gif_frames) > 1:
+                gif_frames[0].save(
+                    handle,
+                    format="GIF",
+                    save_all=True,
+                    append_images=gif_frames[1:],
+                    duration=durations,
+                    loop=loop,
+                    disposal=2,
+                    optimize=False,
+                )
+            else:
+                gif_frames[0].save(handle, format="GIF", optimize=False)
+        elif fmt == "AVIF":
+            first.save(handle, format="AVIF", quality=90)
+        elif fmt == "HEIF":
+            first.save(handle, format="HEIF", quality=95)
         else:
-            first.save(tmp_out, format="PNG", optimize=False)
-    elif fmt == "WEBP":
-        if rest:
-            first.save(
-                tmp_out,
-                format="WEBP",
-                save_all=True,
-                append_images=rest,
-                lossless=True,
-                quality=100,
-                method=4,
-                duration=durations,
-                loop=loop,
-            )
-        else:
-            first.save(tmp_out, format="WEBP", lossless=True, quality=100, method=6)
-    elif fmt == "TIFF":
-        converted: list[Image.Image] = []
-        for frame in frames:
-            if frame.mode in ("P", "CMYK", "YCbCr", "PA"):
-                frame = frame.convert("RGBA" if frame.mode in ("P", "PA") else "RGB")
-            converted.append(frame)
-        compression = "group4" if converted[0].mode == "1" else "tiff_lzw"
-        if rest:
-            converted[0].save(
-                tmp_out,
-                format="TIFF",
-                save_all=True,
-                append_images=converted[1:],
-                compression=compression,
-                tiffinfo={},
-            )
-        else:
-            converted[0].save(tmp_out, format="TIFF", compression=compression, tiffinfo={})
-    elif fmt == "BMP":
-        frame = first
-        if frame.mode not in ("1", "L", "P", "RGB", "RGBA"):
-            frame = frame.convert("RGBA" if "A" in frame.mode else "RGB")
-        frame.save(tmp_out, format="BMP")
-    elif fmt == "GIF":
-        gif_frames = [f.convert("RGBA") if f.mode != "RGBA" else f for f in frames]
-        if len(gif_frames) > 1:
-            gif_frames[0].save(
-                tmp_out,
-                format="GIF",
-                save_all=True,
-                append_images=gif_frames[1:],
-                duration=durations,
-                loop=loop,
-                disposal=2,
-                optimize=False,
-            )
-        else:
-            gif_frames[0].save(tmp_out, format="GIF", optimize=False)
-    elif fmt == "AVIF":
-        first.save(tmp_out, format="AVIF", quality=90)
-    elif fmt == "HEIF":
-        first.save(tmp_out, format="HEIF", quality=95)
-    else:
-        raise ImageCleanError(f"Unsupported image format: {fmt}")
+            raise ImageCleanError(f"Unsupported image format: {fmt}")
 
 
 # ---------------------------------------------------------------------------
@@ -1141,10 +1145,10 @@ def _clean_jpeg(
                 "JPEG",
                 orientation_override=(orientation if exif_orientation == 1 else None),
             )
-            tmp_out.write_bytes(_strip_jpeg_bytes(tmp_out.read_bytes()))
+            write_temp_bytes(tmp_out, _strip_jpeg_bytes(tmp_out.read_bytes()))
             return names, "reencoded"
 
-    tmp_out.write_bytes(_strip_jpeg_bytes(working))
+    write_temp_bytes(tmp_out, _strip_jpeg_bytes(working))
     return names, method
 
 
@@ -1175,7 +1179,7 @@ def _clean_png(source: Path, tmp_out: Path) -> tuple[list[str], str]:
     for chunk in chunks:
         if chunk.ctype in PNG_KEEP_CHUNKS:
             output += chunk.raw
-    tmp_out.write_bytes(bytes(output))
+    write_temp_bytes(tmp_out, bytes(output))
     return names, "lossless"
 
 
@@ -1216,7 +1220,7 @@ def _clean_webp(source: Path, tmp_out: Path) -> tuple[list[str], str]:
         if len(payload) & 1:
             output += b"\x00"
     output[4:8] = struct.pack("<I", len(output) - 8)
-    tmp_out.write_bytes(bytes(output))
+    write_temp_bytes(tmp_out, bytes(output))
     return names, "lossless"
 
 
@@ -1650,7 +1654,11 @@ def verify_image(path: str | Path) -> VerificationReport:
 def _make_temp_in(workdir: Path, suffix: str) -> Path:
     """Create an empty 0600 output file inside a private work directory."""
     tmp_path = workdir / f"output{suffix}"
-    fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    fd = os.open(
+        tmp_path,
+        os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+        0o600,
+    )
     try:
         os.fchmod(fd, 0o600)
     finally:

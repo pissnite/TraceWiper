@@ -108,7 +108,7 @@ def test_appimage_version_and_self_test() -> None:
     assert os.access(APPIMAGE, os.X_OK)
     version = _run([APPIMAGE, "--appimage-extract-and-run", "--version"], timeout=90)
     assert version.returncode == 0, version.stdout
-    assert "TraceWiper 1.0.1" in version.stdout
+    assert "TraceWiper 1.0.2" in version.stdout
 
     proc = _run([APPIMAGE, "--appimage-extract-and-run", "--self-test", str(demo)], timeout=240)
     assert proc.returncode == 0, proc.stdout
@@ -166,6 +166,8 @@ def test_source_self_test_without_demo_exercises_video_pipeline() -> None:
         env["LD_LIBRARY_PATH"] = vendor_lib + (":" + old_ld if old_ld else "")
     proc = _run([sys.executable, "app.py", "--self-test"], env=env or None, timeout=180)
     assert proc.returncode == 0, proc.stdout
+    assert "production protocol whitelist: file,crypto,data" in proc.stdout
+    assert "video file probe (strict protocol whitelist): OK" in proc.stdout
     assert "video clean (lossless): OK" in proc.stdout
     assert "video clean (deep): OK" in proc.stdout
     assert "video convert (MP4): OK" in proc.stdout
@@ -200,3 +202,72 @@ def test_source_never_imports_pil_imagemath() -> None:
                 ):
                     offenders.append(str(path.relative_to(ROOT)))
     assert offenders == []
+
+
+def test_glibc_checker_derives_minimum_from_required_set(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import importlib.util
+    from types import SimpleNamespace
+
+    script = ROOT / "scripts" / "check_glibc_max.py"
+    spec = importlib.util.spec_from_file_location("check_glibc_max", script)
+    mod = importlib.util.module_from_spec(spec)
+    assert spec and spec.loader
+    spec.loader.exec_module(mod)
+    for name in ("a", "b", "c"):
+        (tmp_path / name).write_bytes(b"\x7fELF")
+    monkeypatch.setattr(mod, "REQUIRED_NAMES", {"a", "b"})
+    monkeypatch.setattr(mod.shutil, "which", lambda _name: "/usr/bin/objdump")
+    monkeypatch.setattr(
+        mod.subprocess,
+        "run",
+        lambda *args, **kwargs: SimpleNamespace(
+            returncode=0,
+            stdout="0000000000000000      DF *UND*\t0000000000000000 GLIBC_2.34\n",
+        ),
+    )
+    assert mod.main(["check_glibc_max.py", str(tmp_path), "2.34"]) == 0
+    monkeypatch.setattr(mod.shutil, "which", lambda _name: None)
+    assert mod.main(["check_glibc_max.py", str(tmp_path), "2.34"]) == 1
+
+
+def test_imagemath_guard_script_and_runtime(tmp_path: Path) -> None:
+    import subprocess as sp
+
+    ok = sp.run(
+        [sys.executable, "scripts/check_no_imagemath.py"],
+        cwd=str(ROOT),
+        capture_output=True,
+        text=True,
+    )
+    assert ok.returncode == 0, ok.stderr
+    bad_dir = tmp_path / "src"
+    bad_dir.mkdir()
+    (bad_dir / "bad.py").write_text("from PIL import ImageMath\n", encoding="utf-8")
+    bad = sp.run(
+        [sys.executable, "scripts/check_no_imagemath.py", str(bad_dir)],
+        cwd=str(ROOT),
+        capture_output=True,
+        text=True,
+    )
+    assert bad.returncode == 1
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(ROOT / "src")
+    runtime = sp.run(
+        [sys.executable, "-c", "import sys, tracewiper.core; assert 'PIL.ImageMath' not in sys.modules"],
+        cwd=str(ROOT),
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert runtime.returncode == 0, runtime.stderr
+    lock = (ROOT / "requirements-audit.lock").read_text(encoding="utf-8")
+    assert "pip-audit==2.10.1" in lock and "--hash=sha256:" in lock
+
+
+def test_protocol_whitelist_default_is_strict() -> None:
+    import inspect
+
+    from tracewiper.core import tools
+
+    assert tools.DEFAULT_PROTOCOL_WHITELIST == "file,crypto,data"
+    assert inspect.signature(tools.run_ffmpeg).parameters["protocol_whitelist"].default == "file,crypto,data"

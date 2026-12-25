@@ -985,3 +985,50 @@ def test_make_temp_in_refuses_planted_symlink(tmp_path: Path) -> None:
     with pytest.raises(FileExistsError):
         _make_temp_in(work, ".png")
     assert target.read_text() == "do not overwrite"
+
+
+def test_tiff_verification_fails_closed_without_tifffile(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clean = tmp_path / "clean.tiff"
+    Image.new("RGB", (16, 16), (1, 2, 3)).save(clean, format="TIFF")
+    import builtins
+
+    real_import = builtins.__import__
+
+    def fake_import(name, *args, **kwargs):
+        if name == "tifffile":
+            raise ImportError("blocked for test")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", fake_import)
+    report = verify_image(clean)
+    assert not report.verified
+    assert any("tifffile" in issue for issue in report.issues)
+
+
+def test_default_image_limits_and_error_message(tmp_path: Path) -> None:
+    from tracewiper.core import image_ops
+
+    assert image_ops.MAX_IMAGE_INPUT_BYTES == 256 * 1024 * 1024
+    assert image_ops.MAX_IMAGE_OUTPUT_BYTES == 512 * 1024 * 1024
+    source = tmp_path / "huge.png"
+    with open(source, "wb") as handle:
+        handle.truncate(image_ops.MAX_IMAGE_INPUT_BYTES + 1)
+    result = clean_image(source, tmp_path / "out")
+    assert not result.success
+    assert "limit: 256 MB compressed input" in (result.error or "")
+
+
+def test_temp_writes_never_follow_planted_symlink(tmp_path: Path) -> None:
+    from tracewiper.core.constants import write_temp_bytes
+
+    temp = tmp_path / "output.bin"
+    temp.write_bytes(b"initial")
+    target = tmp_path / "target.txt"
+    target.write_text("safe")
+    temp.unlink()
+    temp.symlink_to(target)
+    with pytest.raises(OSError):
+        write_temp_bytes(temp, b"overwrite")
+    assert target.read_text() == "safe"

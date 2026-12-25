@@ -54,6 +54,7 @@ Release pages have a few files. Here is the simple version:
 | **`TraceWiper-x86_64.AppImage`** | **Yes — this is the app** | One self-contained file. Download, make executable, run. |
 | `SHA256SUMS` | No (optional) | Checksums if you want to verify your download. |
 | `provenance.json` | No (optional) | A build record showing which source commit built the release. |
+| `*.sigstore.json` | No (optional) | Keyless Sigstore signature bundles for the AppImage, `SHA256SUMS`, and `provenance.json`. |
 | `ffmpeg-n9.1-60-g6e8d120833.tar.gz` | **No — not needed to use TraceWiper** | Source code for the FFmpeg build that is already inside the AppImage. It is attached only because TraceWiper includes GPLv3-licensed FFmpeg, and the GPL requires us to provide its source code. You can safely ignore it unless you want to inspect or rebuild FFmpeg. |
 
 **TraceWiper is still all-in-one.** FFmpeg, Qt, Pillow, HEIC/AVIF support, `jpegtran`, and everything else the app needs are packaged **inside** the single AppImage. The FFmpeg source archive is not a second app or an extra dependency; it is only there for license compliance.
@@ -165,7 +166,7 @@ TraceWiper deletes any output that fails its safety checks instead of risking a 
 <summary><strong>Click to expand: what "verified clean" covers, and known limits</strong></summary>
 
 - **Photos:** JPEG/PNG/WebP/TIFF/GIF/BMP/AVIF/HEIC metadata is stripped and verified. JPEG keeps only structural markers (plus one exact canonical 12-byte Adobe APP14 color marker on four-component CMYK/YCCK JPEGs); noncanonical, duplicate, or three-component APP14 payloads and all other non-structural markers are removed and flagged. HEIF/AVIF boxes are structurally audited, GIF accepts only Graphic Control/NETSCAPE extensions, TIFF/DNG fails closed if tifffile is unavailable, and filesystem xattr inspection errors fail closed.
-- **Videos:** ffprobe tags/streams/chapters, fail-closed raw MP4 boxes (including fragmented `moof`/`traf` and custom/malformed boxes), H.264/HEVC SEI, an AAC audio check after re-encoding, and filesystem xattrs are audited. Audio is never copied directly because AAC/AC-3/E-AC-3 in-band metadata cannot be structurally audited.
+- **Videos:** ffprobe tags/streams/chapters, fail-closed raw MP4 boxes (including fragmented `moof`/`traf` and custom/malformed boxes), H.264/HEVC SEI and non-structural NAL auditing (legitimate EOS/EOB terminator NALs are preserved), an AAC audio check after re-encoding, and filesystem xattrs are audited. Audio is never copied directly because AAC/AC-3/E-AC-3 in-band metadata cannot be structurally audited.
 - **MP4 outputs:** only an empty `udta/meta/hdlr + empty ilst` shell and empty `free`/`skip` padding may remain. Any non-empty metadata/padding box, malformed/truncated structure, unknown top-level/child box, or oversized audited section fails verification.
 - **Retained non-identifying fields:** stream language tag (normalized to `und`), generic handler names (`VideoHandler`/`SoundHandler`/`DataHandler`), display width/height/rotation, and empty MP4 metadata/padding shells (no entries/payload).
 - **HDR:** Deep clean copies color primaries/transfer/space tags and encodes HDR10/HLG as 10-bit H.264. SEI-based HDR10 mastering-display/CLL metadata, HDR10+ dynamic metadata, and Dolby Vision are removed. 10-bit H.264 playback compatibility varies.
@@ -174,9 +175,9 @@ TraceWiper deletes any output that fails its safety checks instead of risking a 
 - **RAW/DNG:** decoded to clean JPEGs; raw sensor data and RAW editing flexibility are not preserved.
 - **Not covered yet:** SVG, PDF, folder-level `Thumbs.db`/Spotlight databases, and invisible pixel watermarks (for example Digimarc).
 - **AppImage compatibility:** bundled ELF files require glibc 2.34 or newer (checked in CI; no container/Docker build is used). Standard desktop libraries come from your distribution.
-- **Responsibilities:** outputs are written to 0600 temp files in a 0700 private work directory, verified, then published without overwriting (atomic hard link, or atomic `renameat2(RENAME_NOREPLACE)` from a staged copy). Filesystems supporting neither fail closed. Output permissions are never wider than the source file and the process umask (0600 fallback), and group/world-writable output directories without the sticky bit are refused. Published files are re-audited for xattrs.
-- **Resource limits:** default 128 MB image input / 256 MB output, 8 GB video input / 32 GB output budgets, frame-count and decoded pixel/memory limits, child memory/file-size rlimits (defaults 8 GB AS / 32 GB FSIZE, clamped; overridable via `TRACEWIPER_CHILD_AS_MB` / `TRACEWIPER_CHILD_FSIZE_MB` in source builds), FFmpeg deadlines with process-group kill, minimal child environment, and capped child stderr. `TRACEWIPER_*` environment overrides are ignored in the frozen AppImage. There is no seccomp/bubblewrap sandbox yet.
-- **Dependency advisory note:** Pillow 13.0.0 is listed for CVE-2026-137940 in `ImageMath` divide/modulo; TraceWiper does not import `ImageMath` (enforced by a regression test and the self-test), and a scheduled `pip-audit` workflow fails on dependency advisories.
+- **Responsibilities:** outputs are written to 0600 temp files in a 0700 private work directory anchored by an open directory descriptor (`/proc/self/fd/N`), verified, then published without overwriting (atomic hard link, or atomic `renameat2(RENAME_NOREPLACE)` from a staged copy). Writes use `O_NOFOLLOW` or an inherited output file descriptor, so planted symlinks are never followed. Filesystems supporting neither hard links nor atomic rename fail closed. Output permissions are never wider than the source file and the process umask (0600 fallback), and group/world-writable output directories without the sticky bit are refused. Published files are re-audited for xattrs.
+- **Resource limits:** default 256 MB image input / 512 MB output (raised from the initial 128/256 MB hardening cut; source builds can raise the byte limits with `TRACEWIPER_MAX_IMAGE_INPUT_MB` / `TRACEWIPER_MAX_IMAGE_OUTPUT_MB`), 100 megapixels total decoded image pixels (max 4096 frames), 8 GB video input / 32 GB output budgets, child memory/file-size rlimits (defaults 8 GB AS / 32 GB FSIZE, clamped; overridable via `TRACEWIPER_CHILD_AS_MB` / `TRACEWIPER_CHILD_FSIZE_MB` in source builds), FFmpeg deadlines with process-group kill, minimal child environment, and capped child stderr. `TRACEWIPER_*` environment overrides are ignored in the frozen AppImage. There is no seccomp/bubblewrap sandbox yet.
+- **Dependency advisory note:** Pillow 13.0.0 is listed for CVE-2026-137940 in `ImageMath` divide/modulo; TraceWiper does not import `ImageMath` (enforced by a source AST guard in CI, a regression test, and the self-test), and a scheduled `pip-audit` workflow (hash-locked tooling) fails on new dependency advisories. The known CVE is suppressed only while the source guard passes.
 
 </details>
 
@@ -212,14 +213,14 @@ Diagnostics: `./dist/TraceWiper-x86_64.AppImage --version`, `--self-test [video]
 
 ### Tests
 
-Latest full local run (v1.0.1, portable Python 3.13 environment with PySide6-Essentials, bundled FFmpeg n9.1 and built AppImage, with `TRACEWIPER_DEMO_MOV` supplied): **143 passed, 1 skipped** (DNG sample optional).
+Latest full local run (v1.0.2, portable Python 3.13 environment with PySide6-Essentials, bundled FFmpeg n9.1 and built AppImage, with `TRACEWIPER_DEMO_MOV` supplied): **151 passed, 1 skipped** (DNG sample optional).
 
 Reproducible synthetic-only counts (optional-fixture tests skip automatically when the variables are unset or the files are missing):
 
-- Local checkout with vendor tools and AppImage built, no demo clip: **137 passed, 7 skipped**
-- Public CI `test` job (no vendor tools or AppImage in that job): **133 passed, 11 skipped**
-- Public CI release job pre-build run (excluding packaging tests, before vendor fetch): **130 passed, 6 skipped**
-- Public CI AppImage job packaging tests after build: **5 passed, 3 skipped** (demo-dependent tests skipped)
+- Local checkout with vendor tools and AppImage built, no demo clip: **145 passed, 7 skipped**
+- Public CI `test` job (no vendor tools or AppImage in that job): **141 passed, 11 skipped**
+- Public CI release job pre-build run (excluding packaging tests, before vendor fetch): **135 passed, 6 skipped**
+- Public CI AppImage job packaging tests after build: **8 passed, 3 skipped** (demo-dependent tests skipped)
 
 Coverage includes all image formats and EXIF orientations, extended owner/serial/lens EXIF, CMYK JPEGs and adversarial/noncanonical/duplicate APP14 payloads, non-structural JPEG marker stripping, leading/trailing JPEG data, filesystem xattrs and xattr-error fail-closed behavior, oversized sparse inputs and multi-frame memory budgets, atomic/inode-validated publication fallback and permission preservation, stale workdir sweep, inspector fail-closed sentinel, source inode re-check, RAW/DNG decoding and metadata removal, APNG/animated WebP/GIF, multi-page TIFF, AVIF/HEIC structural box audit, malformed/truncated WebP RIFF rejection, a video format matrix (MOV/MP4/MKV/WebM/AVI/OGV/FLV/TS/WMV/MXF/HEVC/ProRes), fail-closed raw MP4 box audits including fragmented `moof`/`traf` and custom/malformed boxes, input budget and stream validation, audio re-encode verification, FFmpeg timeout/process-group kill regression, structural lossless fallbacks, XMP-only orientation, truncated JPEGs, GIF structural trailing-data checks, bounded PNG text decompression, random marker bytes in mdat (no false positives), Help metadata-policy dialog, folder scan symlink/cap reporting, double-click output opening, the Qt GUI offscreen, lock/ImageMath checks, demo-free self-test, glibc baseline checking, and the built AppImage.
 

@@ -652,6 +652,7 @@ POLICY_NOTES: list[str] = [
     'Image/video width, height and rotation are display content, not hidden metadata; they are kept as-is.',
     'RAW/DNG and camera RAW inputs are decoded to 8-bit sRGB JPEG (quality 95, 4:4:4); raw sensor data, 14-bit latitude and RAW editing flexibility are not preserved.',
     'PNG color/HDR chunks (gAMA, sRGB, cHRM, cICP, mDCV, cLLI) and ICC profiles are removed; HDR/wide-gamut PNG appearance may change.',
+    'Default image limits: 256 MB compressed input, 512 MB output, 100 megapixels total (source builds can raise the byte limits with TRACEWIPER_MAX_IMAGE_INPUT_MB / TRACEWIPER_MAX_IMAGE_OUTPUT_MB).',
     'TraceWiper creates no logs, telemetry or network calls.',
 ]
 
