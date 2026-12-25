@@ -152,15 +152,19 @@ def test_appimage_gui_smoke_offscreen_and_native() -> None:
 def test_source_self_test_without_demo_exercises_video_pipeline() -> None:
     import shutil
 
-    env = None
+    env: dict[str, str] = {}
     if shutil.which("ffmpeg") is None or shutil.which("ffprobe") is None:
         if not STATIC_FFMPEG.is_file() or not STATIC_FFPROBE.is_file():
             pytest.skip("Neither system FFmpeg nor bundled FFmpeg is available")
-        env = {
-            "TRACEWIPER_FFMPEG": str(STATIC_FFMPEG),
-            "TRACEWIPER_FFPROBE": str(STATIC_FFPROBE),
-        }
-    proc = _run([sys.executable, "app.py", "--self-test"], env=env, timeout=180)
+        env["TRACEWIPER_FFMPEG"] = str(STATIC_FFMPEG)
+        env["TRACEWIPER_FFPROBE"] = str(STATIC_FFPROBE)
+    vendor_jpegtran = ROOT / "vendor" / "jpegtran"
+    if shutil.which("jpegtran") is None and vendor_jpegtran.is_file():
+        env["TRACEWIPER_JPEGTRAN"] = str(vendor_jpegtran)
+        vendor_lib = str(ROOT / "vendor")
+        old_ld = os.environ.get("LD_LIBRARY_PATH", "")
+        env["LD_LIBRARY_PATH"] = vendor_lib + (":" + old_ld if old_ld else "")
+    proc = _run([sys.executable, "app.py", "--self-test"], env=env or None, timeout=180)
     assert proc.returncode == 0, proc.stdout
     assert "video clean (lossless): OK" in proc.stdout
     assert "video clean (deep): OK" in proc.stdout
