@@ -2,7 +2,7 @@
 
 [![License: MITNC-1.1](https://img.shields.io/badge/License-MITNC--1.1-red.svg)](LICENSE)
 
-**TraceWiper is a free, offline desktop app for Linux that removes hidden personal info from photos and videos — things like GPS location, camera details, dates and tags — and converts videos to MP4.**
+**TraceWiper is a free offline desktop app for Linux that removes hidden personal info from photos and videos stuff such as; GPS location, camera details, dates and tags. Also has a quick media converter to MP4.**
 
 Drop your files in, click one button, and get clean copies. Your originals are never changed. Nothing is uploaded, and it works with no internet connection.
 
