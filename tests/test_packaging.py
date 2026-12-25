@@ -150,7 +150,17 @@ def test_appimage_gui_smoke_offscreen_and_native() -> None:
 
 
 def test_source_self_test_without_demo_exercises_video_pipeline() -> None:
-    proc = _run([sys.executable, "app.py", "--self-test"], timeout=180)
+    import shutil
+
+    env = None
+    if shutil.which("ffmpeg") is None or shutil.which("ffprobe") is None:
+        if not STATIC_FFMPEG.is_file() or not STATIC_FFPROBE.is_file():
+            pytest.skip("Neither system FFmpeg nor bundled FFmpeg is available")
+        env = {
+            "TRACEWIPER_FFMPEG": str(STATIC_FFMPEG),
+            "TRACEWIPER_FFPROBE": str(STATIC_FFPROBE),
+        }
+    proc = _run([sys.executable, "app.py", "--self-test"], env=env, timeout=180)
     assert proc.returncode == 0, proc.stdout
     assert "video clean (lossless): OK" in proc.stdout
     assert "video clean (deep): OK" in proc.stdout
