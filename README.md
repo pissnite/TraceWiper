@@ -10,9 +10,9 @@ Made with love, mainly through china #1 flash model, deepseek v4.1 flash 1214. I
 
 ## See it in action
 
-![Watch TraceWiper clean a photo in 26 seconds](docs/demo.gif)
+![Watch TraceWiper clean a photo in 26 seconds](docs/tracewiper-demo.gif)
 
-[▶ Watch the full-quality 26-second demo video (MP4)](docs/demo.mp4)
+[▶ Watch the full-quality 26-second demo video (MP4)](docs/tracewiper-demo.mp4)
 
 ## Try it in 30 seconds
 
