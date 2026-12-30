@@ -988,3 +988,118 @@ def test_run_attempt_refuses_symlink_temp_output(tmp_path: Path) -> None:
     assert not ok and not canceled
     assert "safely" in error
     assert target.read_text() == "safe"
+
+
+def test_deep_transcode_args_bounds_x264_threads_for_4k() -> None:
+    from pathlib import Path
+
+    probe = {
+        "format": {"format_name": "mov,mp4,m4a,3gp,3g2,mj2"},
+        "streams": [
+            {
+                "codec_type": "video",
+                "codec_name": "h264",
+                "width": 3840,
+                "height": 2160,
+                "pix_fmt": "yuv420p",
+            }
+        ],
+    }
+    args = video_ops._deep_transcode_args(Path("in.mov"), Path("out.mp4"), probe)
+    assert "-threads" in args
+    threads = int(args[args.index("-threads") + 1])
+    assert 1 <= threads <= 8
+
+
+def test_missing_decoder_detail_is_surfaced() -> None:
+    stderr = (
+        "[aist#0:1/apple_apac @ 0x1] Decoding requested, but no decoder found for: apple_apac\n"
+        "Error opening output file /tmp/x.mp4.\n"
+        "Error opening output files: Invalid argument\n"
+    )
+    detail = video_ops._error_detail(stderr)
+    assert "no decoder found for: apple_apac" in detail
+    assert video_ops._missing_decoder_codecs(detail) == {"apple_apac"}
+
+
+def _make_two_audio_source(tmp_path: Path) -> Path:
+    source = tmp_path / "two_audio.mov"
+    ffmpeg(
+        "-f", "lavfi", "-i", "testsrc2=size=160x120:rate=24:duration=1",
+        "-f", "lavfi", "-i", "sine=frequency=440:duration=1",
+        "-f", "lavfi", "-i", "sine=frequency=880:duration=1",
+        "-map", "0:v:0", "-map", "1:a:0", "-map", "2:a:0",
+        "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+        "-c:a", "aac", "-b:a", "64k",
+        "-metadata", "title=CanaryTitle",
+        str(source),
+    )
+    return source
+
+
+def _install_fake_apac_probe(monkeypatch: pytest.MonkeyPatch, source: Path) -> None:
+    real_probe = ffprobe(source)
+    fake_probe = __import__("copy").deepcopy(real_probe)
+    audio_streams = [s for s in fake_probe.get("streams", []) if s.get("codec_type") == "audio"]
+    assert len(audio_streams) == 2
+    audio_streams[1]["codec_name"] = "apple_apac"
+    original = video_ops.run_ffprobe_json
+
+    def wrapped(path, **kwargs):
+        if Path(path) == source:
+            return fake_probe
+        return original(path, **kwargs)
+
+    monkeypatch.setattr(video_ops, "run_ffprobe_json", wrapped)
+
+
+def _flaky_missing_decoder(monkeypatch: pytest.MonkeyPatch) -> dict[str, bool]:
+    state = {"failed": False}
+    original = video_ops._run_attempt
+
+    def flaky(args, tmp_path, cancel_event, **kwargs):
+        if not state["failed"] and "0:a:1?" in args:
+            state["failed"] = True
+            return False, False, "[aist#0:1/apple_apac] Decoding requested, but no decoder found for: apple_apac"
+        return original(args, tmp_path, cancel_event, **kwargs)
+
+    monkeypatch.setattr(video_ops, "_run_attempt", flaky)
+    return state
+
+
+@pytest.mark.parametrize("deep", [True, False])
+def test_clean_skips_undecodable_audio_track_and_reports_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, deep: bool
+) -> None:
+    source = _make_two_audio_source(tmp_path)
+    _install_fake_apac_probe(monkeypatch, source)
+    state = _flaky_missing_decoder(monkeypatch)
+    result = clean_video(source, tmp_path / "out", deep_clean=deep)
+    assert result.success, result.error
+    assert result.method == ("deep" if deep else "lossless")
+    assert state["failed"] is True
+    assert "apple_apac" in result.message
+    assert "Skipped 1 audio track" in result.message
+    assert any("Unsupported audio track (apple_apac)" in item for item in result.removed)
+    assert result.verification is not None and result.verification.verified
+    probe = ffprobe(result.output)
+    assert [s.get("codec_name") for s in _streams_by_type(probe, "audio")] == ["aac"]
+    assert [s.get("codec_name") for s in _streams_by_type(probe, "video")] == ["h264"]
+
+
+@pytest.mark.parametrize("force", [True, False])
+def test_convert_skips_undecodable_audio_track_and_reports_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, force: bool
+) -> None:
+    source = _make_two_audio_source(tmp_path)
+    _install_fake_apac_probe(monkeypatch, source)
+    state = _flaky_missing_decoder(monkeypatch)
+    result = convert_video(source, tmp_path / "out", force_transcode=force)
+    assert result.success, result.error
+    assert result.method == ("transcode" if force else "remux-audio")
+    assert state["failed"] is True
+    assert "apple_apac" in result.message
+    assert "Skipped 1 audio track" in result.message
+    assert result.verification is not None and result.verification.verified
+    probe = ffprobe(result.output)
+    assert [s.get("codec_name") for s in _streams_by_type(probe, "audio")] == ["aac"]

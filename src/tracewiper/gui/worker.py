@@ -7,7 +7,8 @@ from pathlib import Path
 
 from PySide6.QtCore import QThread, Signal
 
-from ..core import Action, ProcessResult, detect_kind, process_file
+from ..core import Action, MetadataComparison, ProcessResult, detect_kind, process_file
+from ..core.inspection import compare_metadata
 
 
 class ProcessWorker(QThread):
@@ -80,3 +81,37 @@ class ProcessWorker(QThread):
             self.itemFinished.emit(row, result)
             self.progressChanged.emit(position + 1, len(self._jobs))
         self.batchFinished.emit(results)
+
+
+class InspectWorker(QThread):
+    """Runs the read-only metadata inspector off the UI thread."""
+
+    comparisonReady = Signal(object)
+
+    def __init__(self, source: Path, output: Path | None, parent=None) -> None:
+        super().__init__(parent)
+        self._source = source
+        self._output = output
+        self.cancel_event = threading.Event()
+
+    def cancel(self) -> None:
+        self.cancel_event.set()
+
+    def run(self) -> None:  # noqa: D401 - QThread entry point
+        try:
+            comparison = compare_metadata(
+                self._source,
+                self._output,
+                cancel_event=self.cancel_event,
+            )
+        except Exception as exc:
+            comparison = MetadataComparison(
+                source=self._source,
+                output=self._output,
+                before=None,
+                after=None,
+                rows=[],
+                error=f"Could not inspect metadata: {exc}",
+                output_requested=self._output is not None,
+            )
+        self.comparisonReady.emit(comparison)

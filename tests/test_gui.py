@@ -524,3 +524,175 @@ def test_gui_folder_scan_cap_reports_issue(qtbot, window: MainWindow, tmp_path: 
     added, unsupported = window.add_paths([str(folder)])
     assert added == 1
     assert "scan issue" in window._count_label.text()
+
+
+def _inspector_dialog(qtbot, window: MainWindow):
+    qtbot.waitUntil(
+        lambda: window._inspect_dialog is not None and window._inspect_dialog.comparison is not None,
+        timeout=20000,
+    )
+    dialog = window._inspect_dialog
+    qtbot.waitUntil(lambda: window._inspect_worker is None, timeout=10000)
+    return dialog
+
+
+def _close_inspector(qtbot, window: MainWindow, dialog) -> None:
+    dialog.close()
+    qtbot.waitUntil(lambda: window._inspect_worker is None, timeout=10000)
+    QApplication.processEvents()
+
+
+def test_gui_inspect_button_state_and_before_clean_dialog(qtbot, window: MainWindow, tmp_path: Path) -> None:
+    assert not window._inspect_btn.isEnabled()
+    assert not window._act_inspect.isEnabled()
+    jpeg = save_jpeg(tmp_path / "photo.jpg")
+    png = save_png(tmp_path / "image.png")
+    window.add_paths([str(jpeg), str(png)])
+    window._table.selectRow(0)
+    QApplication.processEvents()
+    assert window._inspect_btn.isEnabled()
+    assert window._act_inspect.isEnabled()
+
+    window._table.selectAll()
+    QApplication.processEvents()
+    assert not window._inspect_btn.isEnabled()
+    assert not window._act_inspect.isEnabled()
+
+    window._table.selectRow(0)
+    QApplication.processEvents()
+    qtbot.mouseClick(window._inspect_btn, Qt.MouseButton.LeftButton)
+    dialog = _inspector_dialog(qtbot, window)
+    assert dialog.isVisible()
+    comparison = dialog.comparison
+    assert comparison.error is None
+    assert comparison.output_requested is False
+    assert comparison.after is None
+    assert comparison.before_count > 0
+    assert comparison.removed_count == 0
+    assert comparison.rows and all(row.status == "Present" for row in comparison.rows)
+    assert "metadata field(s) found" in dialog._summary_title.text()
+    assert "not been cleaned yet" in dialog._summary_detail.text()
+    assert dialog._gps_frame.isVisible()
+    assert "12.582222" in dialog._gps_label.text()
+    assert dialog._copy_btn.isEnabled()
+    assert dialog._tree.topLevelItemCount() >= 1
+    assert "GPS location" in dialog._tree.topLevelItem(0).text(0)
+    _close_inspector(qtbot, window, dialog)
+
+
+def test_gui_inspector_after_clean_shows_removed_diff_map_and_copy(
+    qtbot, window: MainWindow, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tracewiper.gui import inspector_dialog as inspector_mod
+
+    opened: list[str] = []
+
+    class FakeDesktopServices:
+        @staticmethod
+        def openUrl(url) -> bool:
+            opened.append(url.toString())
+            return True
+
+    monkeypatch.setattr(inspector_mod, "QDesktopServices", FakeDesktopServices)
+    source = save_jpeg(tmp_path / "photo.jpg")
+    outdir = tmp_path / "out"
+    window.add_paths([str(source)])
+    window.set_output_dir(outdir)
+    qtbot.mouseClick(window._primary_btn, Qt.MouseButton.LeftButton)
+    _wait_done(qtbot, window)
+    assert window._entries[0].status == "Done"
+
+    window._table.selectRow(0)
+    QApplication.processEvents()
+    qtbot.mouseClick(window._inspect_btn, Qt.MouseButton.LeftButton)
+    dialog = _inspector_dialog(qtbot, window)
+    comparison = dialog.comparison
+    assert comparison.error is None
+    assert comparison.output_requested is True
+    assert comparison.after_count == 0
+    assert comparison.remaining_count == 0
+    assert comparison.removed_count == comparison.before_count
+    assert "removed" in dialog._summary_title.text().lower()
+    assert "TraceWiper verification passed" in dialog._summary_detail.text()
+    assert "GPS in source" in dialog._gps_label.text()
+    assert "still present" not in dialog._gps_label.text()
+    statuses = []
+    for i in range(dialog._tree.topLevelItemCount()):
+        category_item = dialog._tree.topLevelItem(i)
+        for j in range(category_item.childCount()):
+            statuses.append(category_item.child(j).text(3))
+    assert statuses and set(statuses) == {"Removed"}
+
+    dialog._copy_gps_btn.click()
+    assert QApplication.clipboard().text() == "12.582222, 45.101944"
+    assert "copied" in dialog._status_label.text().lower()
+
+    dialog._map_btn.click()
+    assert len(opened) == 1
+    assert opened[0].startswith("https://www.openstreetmap.org/?mlat=12.582222&mlon=45.101944")
+    assert "#map=15/12.582222/45.101944" in opened[0]
+
+    dialog._copy_btn.click()
+    report_text = QApplication.clipboard().text()
+    assert "TraceWiper metadata report" in report_text
+    assert "Removed:" in report_text
+    assert "CanaryMake" in report_text
+    _close_inspector(qtbot, window, dialog)
+
+
+def test_gui_inspector_plain_text_values_and_error_state(
+    qtbot, window: MainWindow, tmp_path: Path
+) -> None:
+    from PIL import PngImagePlugin
+
+    source = tmp_path / "markup.png"
+    info = PngImagePlugin.PngInfo()
+    info.add_text("Comment", "<b>not html</b>")
+    Image.new("RGB", (32, 24), (1, 2, 3)).save(source, format="PNG", pnginfo=info)
+    window.add_paths([str(source)])
+    window._table.selectRow(0)
+    QApplication.processEvents()
+    window.inspect_selected()
+    dialog = _inspector_dialog(qtbot, window)
+    assert dialog._summary_title.textFormat() == Qt.TextFormat.PlainText
+    assert dialog._summary_detail.textFormat() == Qt.TextFormat.PlainText
+    assert dialog._path_label.textFormat() == Qt.TextFormat.PlainText
+    values = []
+    for i in range(dialog._tree.topLevelItemCount()):
+        category_item = dialog._tree.topLevelItem(i)
+        for j in range(category_item.childCount()):
+            values.append(category_item.child(j).text(1))
+    assert "<b>not html</b>" in values
+    tooltips = []
+    for i in range(dialog._tree.topLevelItemCount()):
+        category_item = dialog._tree.topLevelItem(i)
+        for j in range(category_item.childCount()):
+            tooltips.append(category_item.child(j).toolTip(1))
+    assert any("&lt;b&gt;not html&lt;/b&gt;" in tooltip for tooltip in tooltips)
+    _close_inspector(qtbot, window, dialog)
+
+    source.unlink()
+    window._table.selectRow(0)
+    QApplication.processEvents()
+    window.inspect_selected()
+    error_dialog = _inspector_dialog(qtbot, window)
+    assert error_dialog.comparison.error is not None
+    assert "Could not inspect" in error_dialog._summary_title.text()
+    assert error_dialog._copy_btn.isEnabled()
+    _close_inspector(qtbot, window, error_dialog)
+
+
+def test_gui_inspector_closed_while_loading_cleans_up_worker(
+    qtbot, window: MainWindow, tmp_path: Path
+) -> None:
+    source = save_png(tmp_path / "photo.png")
+    window.add_paths([str(source)])
+    window._table.selectRow(0)
+    QApplication.processEvents()
+    window.inspect_selected()
+    dialog = window._inspect_dialog
+    assert dialog is not None
+    dialog.close()
+    QApplication.processEvents()
+    qtbot.waitUntil(lambda: window._inspect_worker is None, timeout=10000)
+    assert window._inspect_dialog is None

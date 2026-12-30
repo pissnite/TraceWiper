@@ -45,10 +45,11 @@ from ..core import (
     media_file_filter,
 )
 from ..core.metadata_policy import metadata_policy_text
+from .inspector_dialog import MetadataInspectorDialog
 from .resources import resource_path
 from .theme import apply_theme, theme_tokens
 from .widgets import DropZone, ModeCard, repolish
-from .worker import ProcessWorker
+from .worker import InspectWorker, ProcessWorker
 
 STATUS_TOKEN_KEYS = {
     "Ready": "status_ready",
@@ -87,6 +88,10 @@ class MainWindow(QMainWindow):
         self._output_dir: Path | None = None
         self._worker: ProcessWorker | None = None
         self._worker_jobs: list[tuple] = []
+        self._inspect_worker: InspectWorker | None = None
+        self._inspect_workers: set[InspectWorker] = set()
+        self._inspect_worker_dialog: MetadataInspectorDialog | None = None
+        self._inspect_dialog: MetadataInspectorDialog | None = None
         self._running = False
         self._scanning = False
         self._dark_mode = False
@@ -130,6 +135,12 @@ class MainWindow(QMainWindow):
         self._act_add_folder.setShortcut(QKeySequence("Ctrl+Shift+O"))
         self._act_add_folder.triggered.connect(self.add_folder_dialog)
         file_menu.addAction(self._act_add_folder)
+        file_menu.addSeparator()
+
+        self._act_inspect = QAction("Inspect Metadata...", self)
+        self._act_inspect.setShortcut(QKeySequence("Ctrl+I"))
+        self._act_inspect.triggered.connect(self.inspect_selected)
+        file_menu.addAction(self._act_inspect)
         file_menu.addSeparator()
 
         self._act_remove = QAction("Remove Selected", self)
@@ -228,11 +239,19 @@ class MainWindow(QMainWindow):
         self._add_files_btn.setToolTip("Add photos and videos (Ctrl+O)")
         self._add_folder_btn = QPushButton("Add Folder...")
         self._add_folder_btn.setToolTip("Add every supported photo and video in a folder")
+        self._inspect_btn = QPushButton("Inspect...")
+        self._inspect_btn.setToolTip("View before/after metadata for the selected file (Ctrl+I)")
         self._remove_btn = QPushButton("Remove")
         self._remove_btn.setToolTip("Remove selected files from the list (Delete)")
         self._clear_btn = QPushButton("Clear")
         self._clear_btn.setToolTip("Remove every file from the list")
-        for button in (self._add_files_btn, self._add_folder_btn, self._remove_btn, self._clear_btn):
+        for button in (
+            self._add_files_btn,
+            self._add_folder_btn,
+            self._inspect_btn,
+            self._remove_btn,
+            self._clear_btn,
+        ):
             files_header.addWidget(button)
         main.addLayout(files_header)
 
@@ -451,6 +470,7 @@ class MainWindow(QMainWindow):
         self._drop_zone.clicked.connect(self.add_files_dialog)
         self._add_files_btn.clicked.connect(self.add_files_dialog)
         self._add_folder_btn.clicked.connect(self.add_folder_dialog)
+        self._inspect_btn.clicked.connect(self.inspect_selected)
         self._remove_btn.clicked.connect(self.remove_selected)
         self._clear_btn.clicked.connect(self.clear_all)
         self._clean_card.clicked.connect(lambda: self.select_mode(Action.CLEAN))
@@ -787,13 +807,17 @@ class MainWindow(QMainWindow):
         self._count_label.setText(f"{count} file{'' if count == 1 else 's'}  |  {friendly_size(total)}")
 
     def _update_remove_state(self) -> None:
-        has_selection = bool(self._table.selectionModel().selectedRows()) if self._entries else False
+        selected_rows = self._table.selectionModel().selectedRows() if self._entries else []
+        has_selection = bool(selected_rows)
         remove_enabled = has_selection and not self._running
         clear_enabled = bool(self._entries) and not self._running
+        inspect_enabled = len(selected_rows) == 1 and not self._running
         self._remove_btn.setEnabled(remove_enabled)
         self._clear_btn.setEnabled(clear_enabled)
         self._act_remove.setEnabled(remove_enabled)
         self._act_clear.setEnabled(clear_enabled)
+        self._inspect_btn.setEnabled(inspect_enabled)
+        self._act_inspect.setEnabled(inspect_enabled)
 
     def set_dark_mode(self, enabled: bool) -> None:
         """Switch the classic theme between light and dark and refresh row colors."""
@@ -881,6 +905,7 @@ class MainWindow(QMainWindow):
         for widget in (
             self._add_files_btn,
             self._add_folder_btn,
+            self._inspect_btn,
             self._browse_btn,
             self._reset_output_btn,
             self._deep_clean,
@@ -899,6 +924,8 @@ class MainWindow(QMainWindow):
             self._clear_btn.setEnabled(False)
             self._act_remove.setEnabled(False)
             self._act_clear.setEnabled(False)
+            self._inspect_btn.setEnabled(False)
+            self._act_inspect.setEnabled(False)
         else:
             self._refresh_action_state()
             self._update_remove_state()
@@ -1124,6 +1151,99 @@ class MainWindow(QMainWindow):
         if self._last_output_dir is not None and self._last_output_dir.exists():
             QDesktopServices.openUrl(QUrl.fromLocalFile(str(self._last_output_dir)))
 
+    def inspect_selected(self) -> None:
+        if self._running:
+            return
+        rows = sorted({index.row() for index in self._table.selectionModel().selectedRows()})
+        if len(rows) != 1:
+            return
+        self.inspect_row(rows[0])
+
+    def inspect_row(self, row: int) -> None:
+        """Open the metadata inspector for one row (source + cleaned output if any)."""
+        if not (0 <= row < len(self._entries)):
+            return
+        entry = self._entries[row]
+        output: Path | None = None
+        verification_text: str | None = None
+        if entry.result is not None and entry.result.success and entry.output is not None:
+            output = entry.output
+            if entry.result.verification is not None:
+                if entry.result.verification.verified:
+                    verification_text = "TraceWiper verification passed."
+                else:
+                    verification_text = "TraceWiper verification failed: " + "; ".join(
+                        entry.result.verification.issues
+                    )
+        if self._inspect_worker is not None:
+            self._inspect_worker.cancel()
+            self._inspect_worker.wait(2000)
+        if self._inspect_dialog is not None:
+            try:
+                self._inspect_dialog.close()
+                self._inspect_dialog.deleteLater()
+            except RuntimeError:
+                pass
+            self._inspect_dialog = None
+        dialog = MetadataInspectorDialog(
+            entry.path,
+            output=output,
+            dark_mode=self._dark_mode,
+            verification_text=verification_text,
+            parent=self,
+        )
+        self._inspect_dialog = dialog
+        worker = InspectWorker(entry.path, output, self)
+        self._inspect_worker = worker
+        self._inspect_workers.add(worker)
+        self._inspect_worker_dialog = dialog
+        worker.comparisonReady.connect(
+            lambda comparison, w=worker, d=dialog: self._on_inspection_ready(w, d, comparison)
+        )
+        worker.finished.connect(lambda w=worker, d=dialog: self._on_inspection_worker_finished(w, d))
+        dialog.finished.connect(lambda _result, d=dialog: self._on_inspect_dialog_closed(d))
+        dialog.open()
+        worker.start()
+
+    def _on_inspection_ready(
+        self,
+        worker: InspectWorker,
+        dialog: MetadataInspectorDialog,
+        comparison,
+    ) -> None:
+        if worker is not self._inspect_worker or dialog is not self._inspect_dialog:
+            return
+        dialog.set_comparison(comparison)
+
+    def _on_inspection_worker_finished(
+        self,
+        worker: InspectWorker,
+        dialog: MetadataInspectorDialog,
+    ) -> None:
+        self._inspect_workers.discard(worker)
+        if self._inspect_worker is worker:
+            self._inspect_worker = None
+            self._inspect_worker_dialog = None
+        worker.deleteLater()
+        if self._inspect_dialog is not dialog:
+            try:
+                dialog.deleteLater()
+            except RuntimeError:
+                pass
+
+    def _on_inspect_dialog_closed(self, dialog: MetadataInspectorDialog) -> None:
+        if self._inspect_dialog is not dialog:
+            return
+        self._inspect_dialog = None
+        worker = self._inspect_worker
+        if worker is not None and self._inspect_worker_dialog is dialog:
+            worker.cancel()
+        else:
+            try:
+                dialog.deleteLater()
+            except RuntimeError:
+                pass
+
     def _on_cell_double_clicked(self, row: int, _column: int) -> None:
         if 0 <= row < len(self._entries):
             entry = self._entries[row]
@@ -1192,6 +1312,14 @@ class MainWindow(QMainWindow):
             "empty MP4 metadata/padding shells and display width/height/rotation are retained; they contain no "
             "personal metadata."
             "<br><br>"
+            "<b>Metadata Inspector</b><br>"
+            "Select one file and click <i>Inspect...</i> (Ctrl+I) to see the metadata fields found in the source, "
+            "including GPS coordinates, camera/device serials, owner names, software, timestamps, embedded "
+            "thumbnails and XMP properties. After cleaning, the same dialog shows the cleaned output and a "
+            "field-by-field removed/remaining diff. Inspection is read-only and bounded; values are shown as "
+            "plain text. The map button opens OpenStreetMap in your browser only when you click it; TraceWiper "
+            "itself makes no network calls."
+            "<br><br>"
             "<b>Resolution and verification scope</b><br>"
             "Image/video width, height and rotation are part of the media content needed to display it, not hidden "
             "metadata; they are kept as-is. Verification covers the listed container/stream tags, raw MP4 boxes, "
@@ -1227,11 +1355,17 @@ class MainWindow(QMainWindow):
         box.exec()
 
     def _shutdown_worker(self) -> None:
+        for inspect_worker in list(self._inspect_workers):
+            inspect_worker.cancel()
+            inspect_worker.wait(8000)
         if self._worker is not None:
             self._worker.cancel()
             self._worker.wait(8000)
 
     def closeEvent(self, event) -> None:  # type: ignore[override]
+        for inspect_worker in list(self._inspect_workers):
+            inspect_worker.cancel()
+            inspect_worker.wait(8000)
         if self._worker is not None:
             self._worker.cancel()
             self._cancel_btn.setEnabled(False)

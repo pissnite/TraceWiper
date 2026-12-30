@@ -402,7 +402,7 @@ QCheckBox::indicator:disabled {
 }
 
 /* ---------- List view / table ---------- */
-QTableWidget {
+QTableWidget, QTreeWidget {
     background-color: @field@;
     alternate-background-color: @table_alt@;
     color: @text@;
@@ -416,7 +416,7 @@ QTableWidget {
     selection-color: @selected_text@;
     outline: none;
 }
-QTableWidget::item {
+QTableWidget::item, QTreeWidget::item {
     padding: 3px 6px;
     border: none;
 }

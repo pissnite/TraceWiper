@@ -22,7 +22,7 @@ def _run_self_test(extra_paths: list[str]) -> int:
     """Headless packaging diagnostic (used to validate the AppImage bundle)."""
     from PIL import Image, PngImagePlugin
 
-    from ..core import clean_image, clean_video, convert_video
+    from ..core import clean_image, clean_video, compare_metadata, convert_video, inspect_metadata
     from ..core.tools import DEFAULT_PROTOCOL_WHITELIST, ffmpeg_path, ffprobe_path, run_ffmpeg
 
     print(f"{APP_NAME} {__version__} self-test")
@@ -64,6 +64,14 @@ def _run_self_test(extra_paths: list[str]) -> int:
         if b"SelfTestCanaryPNG" in result.output.read_bytes():
             print("PNG SELF-TEST FAILED: canary survived")
             return 1
+        report = inspect_metadata(png_path)
+        if report.error or not any("SelfTestCanaryPNG" in f.value for f in report.fields):
+            print("METADATA INSPECTOR SELF-TEST FAILED: PNG source not inspected", report.error)
+            return 1
+        comparison = compare_metadata(png_path, result.output)
+        if comparison.error or comparison.removed_count == 0 or comparison.remaining_count != 0 or comparison.after_count != 0:
+            print("METADATA INSPECTOR SELF-TEST FAILED: PNG diff", comparison.error)
+            return 1
         print("image clean (PNG lossless): OK")
 
         # JPEG with EXIF canary
@@ -71,8 +79,21 @@ def _run_self_test(extra_paths: list[str]) -> int:
         exif = Image.Exif()
         exif[0x010F] = "SelfTestCanaryMake"
         exif[0x0110] = "SelfTestCanaryModel"
+        exif[0x0131] = "SelfTestCanarySoftware"
+        exif[0xA430] = "SelfTestCanaryOwner"
+        exif[0xA431] = "SelfTestCanarySerial"
+        exif[0x8825] = {
+            1: "N",
+            2: (12.0, 34.0, 56.0),
+            3: "E",
+            4: (45.0, 6.0, 7.0),
+        }
         jpg_path = work / "probe.jpg"
         jpg.save(jpg_path, quality=90, exif=exif.tobytes(), comment=b"SelfTestCanaryComment")
+        report = inspect_metadata(jpg_path)
+        if report.error or not report.gps or report.get("exif:BodySerialNumber") is None:
+            print("METADATA INSPECTOR SELF-TEST FAILED: JPEG source not inspected", report.error)
+            return 1
         result = clean_image(jpg_path, work / "out")
         if not result.success or result.output is None:
             print("JPEG SELF-TEST FAILED:", result.error)
@@ -80,6 +101,10 @@ def _run_self_test(extra_paths: list[str]) -> int:
         raw = result.output.read_bytes()
         if b"SelfTestCanary" in raw or b"Exif" in raw:
             print("JPEG SELF-TEST FAILED: canary survived")
+            return 1
+        comparison = compare_metadata(jpg_path, result.output)
+        if comparison.error or not comparison.removed_count or comparison.remaining_count != 0 or comparison.after_count != 0:
+            print("METADATA INSPECTOR SELF-TEST FAILED: JPEG diff", comparison.error)
             return 1
         print("image clean (JPEG lossless): OK")
 
@@ -145,7 +170,12 @@ def _run_self_test(extra_paths: list[str]) -> int:
                     "-f", "lavfi", "-i", "testsrc2=size=160x120:rate=24:duration=0.5",
                     "-f", "lavfi", "-i", "sine=frequency=440:duration=0.5",
                     "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
-                    "-c:a", "aac", "-b:a", "64k", str(probe_video),
+                    "-c:a", "aac", "-b:a", "64k",
+                    "-metadata", "title=SelfTestCanaryTitle",
+                    "-metadata", "artist=SelfTestCanaryArtist",
+                    "-metadata", "location=+12.3456-045.6789/",
+                    "-metadata", "make=SelfTestCanaryMake",
+                    str(probe_video),
                 ],
                 timeout=60,
                 protocol_whitelist="file,crypto,data,lavfi",
@@ -166,17 +196,33 @@ def _run_self_test(extra_paths: list[str]) -> int:
             video_paths.append(probe_video)
 
         for path in video_paths:
+            report = inspect_metadata(path)
+            if report.error:
+                print("METADATA INSPECTOR SELF-TEST FAILED: video source not inspected", report.error)
+                return 1
+            if not extra_paths and (not report.gps or report.get("video:format:title") is None):
+                print("METADATA INSPECTOR SELF-TEST FAILED: video tags/GPS not found")
+                return 1
             for deep, label in ((False, "lossless"), (True, "deep")):
                 result = clean_video(path, work / f"video-{label}", deep_clean=deep)
                 if not result.success or result.output is None:
                     print(f"VIDEO SELF-TEST FAILED ({label}):", result.error)
+                    return 1
+                comparison = compare_metadata(path, result.output)
+                if comparison.error or comparison.after_count != 0 or comparison.remaining_count != 0:
+                    print(f"METADATA INSPECTOR SELF-TEST FAILED: video {label} diff", comparison.error)
                     return 1
                 print(f"video clean ({label}): OK -> {result.output.name} [{result.method_label}]")
             result = convert_video(path, work / "video-convert")
             if not result.success or result.output is None:
                 print("VIDEO CONVERT SELF-TEST FAILED:", result.error)
                 return 1
+            comparison = compare_metadata(path, result.output)
+            if comparison.error or comparison.after_count != 0 or comparison.remaining_count != 0:
+                print("METADATA INSPECTOR SELF-TEST FAILED: video convert diff", comparison.error)
+                return 1
             print(f"video convert (MP4): OK -> {result.output.name} [{result.method_label}]")
+        print("metadata inspector (before/after diff): OK")
 
     if "PIL.ImageMath" in sys.modules:
         print("SELFTEST FAILED: PIL.ImageMath was imported (CVE-2026-137940 surface)")
@@ -195,7 +241,10 @@ def main(argv: list[str] | None = None) -> int:
         print(f"{APP_NAME} {__version__}")
         return 0
 
-    smoke_test = "--smoke-test" in args or env_value("TRACEWIPER_SMOKE_TEST") == "1"
+    # Evaluate the environment override before the CLI short-circuit so that
+    # --smoke-test also exercises the env_value import path used on normal launch.
+    env_smoke_test = env_value("TRACEWIPER_SMOKE_TEST") == "1"
+    smoke_test = "--smoke-test" in args or env_smoke_test
     file_args = [arg for arg in args[1:] if not arg.startswith("-")]
 
     QApplication.setApplicationName(APP_NAME)

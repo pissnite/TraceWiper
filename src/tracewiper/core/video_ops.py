@@ -211,6 +211,94 @@ def _validate_probe(probe: dict[str, Any]) -> None:
         )
 
 
+_MISSING_DECODER_RE = re.compile(
+    r"(?:no decoder found for|unknown decoder)\s*:?\s*['\"]?([A-Za-z0-9_.-]+)",
+    re.IGNORECASE,
+)
+
+
+def _missing_decoder_codecs(error: str) -> set[str]:
+    """Extract codec names FFmpeg reported as having no decoder."""
+    return {match.group(1).strip().lower() for match in _MISSING_DECODER_RE.finditer(error or "")}
+
+
+def _filter_unsupported_audio(
+    probe: dict[str, Any],
+    blocked_codecs: set[str],
+) -> tuple[dict[str, Any], list[str]]:
+    """Return a probe with undecodable audio streams removed, plus their codecs.
+
+    ``_tracewiper_audio_map`` records the original 0-based audio ordinals of the
+    kept streams so command builders can map them explicitly instead of using
+    ``0:a?`` (which would still try to decode an unsupported track).
+    """
+    if not blocked_codecs:
+        return probe, []
+    blocked = {str(codec).strip().lower() for codec in blocked_codecs}
+    kept_streams: list[dict[str, Any]] = []
+    selected_ordinals: list[int] = []
+    skipped: list[str] = []
+    audio_ordinal = 0
+    for stream in probe.get("streams", []):
+        if stream.get("codec_type") == "audio":
+            codec = str(stream.get("codec_name", "")).strip().lower()
+            if codec in blocked:
+                skipped.append(codec or "unknown")
+                audio_ordinal += 1
+                continue
+            selected_ordinals.append(audio_ordinal)
+            audio_ordinal += 1
+        kept_streams.append(stream)
+    filtered = dict(probe)
+    filtered["streams"] = kept_streams
+    filtered["_tracewiper_audio_map"] = selected_ordinals
+    return filtered, skipped
+
+
+def _skipped_audio_note(skipped: list[str]) -> str:
+    if not skipped:
+        return ""
+    counts: dict[str, int] = {}
+    for codec in skipped:
+        counts[codec] = counts.get(codec, 0) + 1
+    detail = ", ".join(
+        f"{codec} x{count}" if count > 1 else codec
+        for codec, count in counts.items()
+    )
+    return f" Skipped {len(skipped)} audio track(s) that FFmpeg cannot decode ({detail})."
+
+
+def _skipped_audio_labels(skipped: list[str]) -> list[str]:
+    labels: list[str] = []
+    for codec in skipped:
+        label = f"Unsupported audio track ({codec})"
+        if label not in labels:
+            labels.append(label)
+    return labels
+
+
+def _audio_map(probe: dict[str, Any]) -> list[int]:
+    mapping = probe.get("_tracewiper_audio_map")
+    if isinstance(mapping, list):
+        result: list[int] = []
+        for item in mapping:
+            try:
+                ordinal = int(item)
+            except (TypeError, ValueError):
+                continue
+            if ordinal >= 0:
+                result.append(ordinal)
+        return result
+    return list(range(len(_audio_streams(probe))))
+
+
+def _audio_map_args(probe: dict[str, Any]) -> list[str]:
+    args: list[str] = []
+    for ordinal in _audio_map(probe):
+        args += ["-map", f"0:a:{ordinal}?"]
+    return args
+
+
 def _check_video_input_size(path: Path) -> None:
     try:
         size = path.stat().st_size
@@ -1024,6 +1112,26 @@ def _is_hdr(vstream: dict[str, Any]) -> bool:
     return str(vstream.get("color_transfer", "")) in HDR_TRANSFERS
 
 
+def _x264_thread_count(vstream: dict[str, Any]) -> int:
+    """Bound x264 frame threads so 4K/8K transcodes fit the child memory budget."""
+    try:
+        width = max(0, int(vstream.get("width") or 0))
+        height = max(0, int(vstream.get("height") or 0))
+    except (TypeError, ValueError):
+        width = height = 0
+    pixels = width * height
+    cpus = os.cpu_count() or 4
+    if pixels >= 20_000_000:  # 8K and larger
+        cap = 4
+    elif pixels >= 7_000_000:  # 4K
+        cap = 8
+    elif pixels >= 2_000_000:  # 1080p
+        cap = 12
+    else:
+        cap = 16
+    return max(1, min(cpus, cap))
+
+
 def _deep_transcode_args(
     source: Path,
     tmp_out: Path,
@@ -1043,8 +1151,7 @@ def _deep_transcode_args(
         _ffmpeg_input(source),
         "-map",
         "0:V:0?",
-        "-map",
-        "0:a?",
+        *_audio_map_args(probe),
         "-map_metadata",
         "-1",
         "-map_chapters",
@@ -1056,6 +1163,8 @@ def _deep_transcode_args(
         *_language_args(probe),
         "-c:v",
         "libx264",
+        "-threads",
+        str(_x264_thread_count(vstream)),
         "-preset",
         "medium",
         "-crf",
@@ -1109,8 +1218,7 @@ def _remux_args(source: Path, tmp_out: Path, probe: dict[str, Any], out_ext: str
         _ffmpeg_input(source),
         "-map",
         "0:V:0?",
-        "-map",
-        "0:a?",
+        *_audio_map_args(probe),
         "-map_metadata",
         "-1",
         "-map_chapters",
@@ -1156,8 +1264,7 @@ def _smart_convert_args(source: Path, tmp_out: Path, probe: dict[str, Any]) -> t
             _ffmpeg_input(source),
             "-map",
             "0:V:0?",
-            "-map",
-            "0:a?",
+            *_audio_map_args(probe),
             "-map_metadata",
             "-1",
             "-map_chapters",
@@ -1184,8 +1291,7 @@ def _smart_convert_args(source: Path, tmp_out: Path, probe: dict[str, Any]) -> t
             _ffmpeg_input(source),
             "-map",
             "0:V:0?",
-            "-map",
-            "0:a?",
+            *_audio_map_args(probe),
             "-map_metadata",
             "-1",
             "-map_chapters",
@@ -1236,6 +1342,16 @@ def _make_temp_in(workdir: Path, suffix: str) -> Path:
     finally:
         os.close(fd)
     return tmp_path
+
+
+def _fresh_temp_in(workdir: Path, suffix: str) -> Path:
+    """Clear a previous failed attempt's temp output, then create a fresh one."""
+    candidate = workdir / f"output{suffix}"
+    try:
+        candidate.unlink(missing_ok=True)
+    except OSError:
+        pass
+    return _make_temp_in(workdir, suffix)
 
 
 def _processing_timeout(source: Path) -> float:
@@ -1345,7 +1461,8 @@ def _error_detail(stderr: str) -> str:
     lines = [line.strip() for line in stderr.strip().splitlines() if line.strip()]
     if not lines:
         return "FFmpeg failed without an error message."
-    detail = lines[-1]
+    decoder_lines = [line for line in lines if _MISSING_DECODER_RE.search(line)]
+    detail = decoder_lines[-1] if decoder_lines else lines[-1]
     return detail[:400]
 
 
@@ -1464,7 +1581,9 @@ def clean_video(
     Pass ``deep_clean=False`` for the faster lossless-video path: an audited
     H.264/HEVC video bitstream is copied and audio is re-encoded to fresh AAC.
     Any residual codec-level encoder/device markers or unremovable metadata
-    cause the lossless path to fall back to Deep clean automatically.
+    cause the lossless path to fall back to Deep clean automatically. Audio
+    streams FFmpeg cannot decode (for example Apple APAC spatial audio) are
+    skipped and reported instead of failing the whole clean.
     """
     source = Path(source)
     result = ProcessResult(source=source, kind=MediaKind.VIDEO, action=Action.CLEAN, success=False)
@@ -1508,6 +1627,32 @@ def clean_video(
     except OSError:
         source_mode = None
 
+    blocked_codecs: set[str] = set()
+    skipped_codecs: list[str] = []
+
+    def current_probe() -> dict[str, Any]:
+        nonlocal skipped_codecs
+        attempt_probe, skipped_codecs = _filter_unsupported_audio(probe, blocked_codecs)
+        return attempt_probe
+
+    def note_missing_decoder(error: str, attempt_probe: dict[str, Any]) -> bool:
+        nonlocal blocked_codecs
+        missing = _missing_decoder_codecs(error)
+        if not missing:
+            return False
+        audio_codecs = {
+            str(stream.get("codec_name", "")).strip().lower()
+            for stream in _audio_streams(attempt_probe)
+        }
+        relevant = missing & audio_codecs
+        if not relevant:
+            return False
+        new_blocked = blocked_codecs | relevant
+        if new_blocked == blocked_codecs:
+            return False
+        blocked_codecs = new_blocked
+        return True
+
     if not deep_clean and not lossless_block:
         out_ext = _clean_container_ext(ext)
         try:
@@ -1516,58 +1661,72 @@ def clean_video(
             result.error = f"Could not create temporary work folder: {exc}"
             return result
         try:
-            tmp_path = _make_temp_in(workdir, out_ext)
-            ok, canceled, error = _run_attempt(
-                _remux_args(source, tmp_path, probe, out_ext),
-                tmp_path,
-                cancel_event,
-                timeout=timeout,
-                output_budget=output_budget,
-            )
-            if canceled:
-                result.canceled = True
-                result.error = "Cancelled."
-                return result
-            if ok:
-                expected_stat = os.lstat(tmp_path)
-                # Verify the temp file BEFORE publishing it under its final name.
-                report = verify_video(tmp_path, cancel_event=cancel_event)
+            while True:
                 if cancel_event is not None and cancel_event.is_set():
                     result.canceled = True
                     result.error = "Cancelled."
                     return result
-                if report.verified:
-                    try:
-                        published = publish_output(
-                            tmp_path,
-                            dest_dir,
-                            source.stem,
-                            "_clean",
-                            out_ext,
-                            expected_stat=expected_stat,
-                            source_mode=source_mode,
-                            cancel_event=cancel_event,
-                        )
-                    except InterruptedError:
+                attempt_probe = current_probe()
+                try:
+                    tmp_path = _fresh_temp_in(workdir, out_ext)
+                except OSError as exc:
+                    result.error = f"Could not create temporary file: {exc}"
+                    return result
+                ok, canceled, error = _run_attempt(
+                    _remux_args(source, tmp_path, attempt_probe, out_ext),
+                    tmp_path,
+                    cancel_event,
+                    timeout=timeout,
+                    output_budget=output_budget,
+                )
+                if canceled:
+                    result.canceled = True
+                    result.error = "Cancelled."
+                    return result
+                if ok:
+                    expected_stat = os.lstat(tmp_path)
+                    # Verify the temp file BEFORE publishing it under its final name.
+                    report = verify_video(tmp_path, cancel_event=cancel_event)
+                    if cancel_event is not None and cancel_event.is_set():
                         result.canceled = True
                         result.error = "Cancelled."
                         return result
-                    except OSError as exc:
-                        result.error = f"Could not save output: {exc}"
+                    if report.verified:
+                        try:
+                            published = publish_output(
+                                tmp_path,
+                                dest_dir,
+                                source.stem,
+                                "_clean",
+                                out_ext,
+                                expected_stat=expected_stat,
+                                source_mode=source_mode,
+                                cancel_event=cancel_event,
+                            )
+                        except InterruptedError:
+                            result.canceled = True
+                            result.error = "Cancelled."
+                            return result
+                        except OSError as exc:
+                            result.error = f"Could not save output: {exc}"
+                            return result
+                        removed_out = list(removed) + _skipped_audio_labels(skipped_codecs)
+                        result.success = True
+                        result.output = published
+                        result.method = "lossless"
+                        result.removed = removed_out
+                        result.verification = report
+                        result.message = _removed_summary(removed_out) + (
+                            " Lossless mode copies the audited video bitstream and re-encodes audio to fresh AAC; "
+                            "use Deep clean to remove codec-internal video encoder strings too."
+                        ) + _skipped_audio_note(skipped_codecs)
                         return result
-                    result.success = True
-                    result.output = published
-                    result.method = "lossless"
-                    result.removed = removed
-                    result.verification = report
-                    result.message = _removed_summary(removed) + (
-                        " Lossless mode copies the audited video bitstream and re-encodes audio to fresh AAC; "
-                        "use Deep clean to remove codec-internal video encoder strings too."
-                    )
-                    return result
-                fallback_reason = "Lossless remux could not be verified clean: " + "; ".join(report.issues)
-            else:
+                    fallback_reason = "Lossless remux could not be verified clean: " + "; ".join(report.issues)
+                    break
+                if note_missing_decoder(error, attempt_probe):
+                    continue
                 fallback_reason = f"Lossless remux failed: {error}"
+                break
         except OSError as exc:
             result.error = f"Could not create temporary file: {exc}"
             return result
@@ -1589,68 +1748,81 @@ def clean_video(
         result.error = f"Could not create temporary work folder: {exc}"
         result.fallback_reason = fallback_reason
         return result
+    published: Path | None = None
+    report = None
     try:
-        try:
-            tmp_path = _make_temp_in(workdir, ".mp4")
-        except OSError as exc:
-            result.error = f"Could not create temporary file: {exc}"
-            result.fallback_reason = fallback_reason
-            return result
-        args = _deep_transcode_args(source, tmp_path, probe, out_ext=".mp4")
-        ok, canceled, error = _run_attempt(
-            args, tmp_path, cancel_event, timeout=timeout, output_budget=output_budget
-        )
-        if canceled:
-            result.canceled = True
-            result.error = "Cancelled."
-            return result
-        if not ok:
-            result.error = f"Deep clean failed: {error}"
-            if fallback_reason:
+        while True:
+            if cancel_event is not None and cancel_event.is_set():
+                result.canceled = True
+                result.error = "Cancelled."
+                return result
+            attempt_probe = current_probe()
+            try:
+                tmp_path = _fresh_temp_in(workdir, ".mp4")
+            except OSError as exc:
+                result.error = f"Could not create temporary file: {exc}"
                 result.fallback_reason = fallback_reason
-            return result
-        expected_stat = os.lstat(tmp_path)
-        report = verify_video(tmp_path, cancel_event=cancel_event)
-        if cancel_event is not None and cancel_event.is_set():
-            result.canceled = True
-            result.error = "Cancelled."
-            return result
-        if not report.verified:
-            result.error = report.as_text()
-            result.verification = report
-            result.fallback_reason = fallback_reason
-            return result
-        try:
-            published = publish_output(
-                tmp_path,
-                dest_dir,
-                source.stem,
-                "_clean",
-                ".mp4",
-                expected_stat=expected_stat,
-                source_mode=source_mode,
-                cancel_event=cancel_event,
+                return result
+            args = _deep_transcode_args(source, tmp_path, attempt_probe, out_ext=".mp4")
+            ok, canceled, error = _run_attempt(
+                args, tmp_path, cancel_event, timeout=timeout, output_budget=output_budget
             )
-        except InterruptedError:
-            result.canceled = True
-            result.error = "Cancelled."
-            return result
-        except OSError as exc:
-            result.error = f"Could not save output: {exc}"
-            result.fallback_reason = fallback_reason
-            return result
+            if canceled:
+                result.canceled = True
+                result.error = "Cancelled."
+                return result
+            if not ok:
+                if note_missing_decoder(error, attempt_probe):
+                    continue
+                result.error = f"Deep clean failed: {error}"
+                if fallback_reason:
+                    result.fallback_reason = fallback_reason
+                return result
+            expected_stat = os.lstat(tmp_path)
+            report = verify_video(tmp_path, cancel_event=cancel_event)
+            if cancel_event is not None and cancel_event.is_set():
+                result.canceled = True
+                result.error = "Cancelled."
+                return result
+            if not report.verified:
+                result.error = report.as_text()
+                result.verification = report
+                result.fallback_reason = fallback_reason
+                return result
+            try:
+                published = publish_output(
+                    tmp_path,
+                    dest_dir,
+                    source.stem,
+                    "_clean",
+                    ".mp4",
+                    expected_stat=expected_stat,
+                    source_mode=source_mode,
+                    cancel_event=cancel_event,
+                )
+            except InterruptedError:
+                result.canceled = True
+                result.error = "Cancelled."
+                return result
+            except OSError as exc:
+                result.error = f"Could not save output: {exc}"
+                result.fallback_reason = fallback_reason
+                return result
+            break
     finally:
         cleanup_workdir(workdir)
 
+    removed_out = list(removed) + _skipped_audio_labels(skipped_codecs)
     result.success = True
     result.output = published
     result.method = method
-    result.removed = removed
+    result.removed = removed_out
     result.verification = report
     result.fallback_reason = fallback_reason
-    result.message = _removed_summary(removed)
+    result.message = _removed_summary(removed_out)
     if fallback_reason:
         result.message += " Lossless remux was not possible, so the video was re-encoded to MP4."
+    result.message += _skipped_audio_note(skipped_codecs)
     return result
 
 
@@ -1669,7 +1841,8 @@ def convert_video(
     """Convert a video to MP4, fully re-encoding to H.264/AAC by default.
 
     Pass ``force_transcode=False`` for smart remux/transcode. Either way the
-    output is metadata-cleaned and independently verified.
+    output is metadata-cleaned and independently verified. Audio streams
+    FFmpeg cannot decode are skipped and reported.
     """
     source = Path(source)
     result = ProcessResult(source=source, kind=MediaKind.VIDEO, action=Action.CONVERT, success=False)
@@ -1716,6 +1889,32 @@ def convert_video(
         attempts.append(("smart", ""))
         attempts.append(("fallback", "transcode-fallback"))
 
+    blocked_codecs: set[str] = set()
+    skipped_codecs: list[str] = []
+
+    def current_probe() -> dict[str, Any]:
+        nonlocal skipped_codecs
+        attempt_probe, skipped_codecs = _filter_unsupported_audio(probe, blocked_codecs)
+        return attempt_probe
+
+    def note_missing_decoder(error: str, attempt_probe: dict[str, Any]) -> bool:
+        nonlocal blocked_codecs
+        missing = _missing_decoder_codecs(error)
+        if not missing:
+            return False
+        audio_codecs = {
+            str(stream.get("codec_name", "")).strip().lower()
+            for stream in _audio_streams(attempt_probe)
+        }
+        relevant = missing & audio_codecs
+        if not relevant:
+            return False
+        new_blocked = blocked_codecs | relevant
+        if new_blocked == blocked_codecs:
+            return False
+        blocked_codecs = new_blocked
+        return True
+
     for attempt_name, method in attempts:
         try:
             workdir = create_private_workdir(dest_dir)
@@ -1724,79 +1923,88 @@ def convert_video(
             result.fallback_reason = fallback_reason
             return result
         try:
-            try:
-                tmp_path = _make_temp_in(workdir, ".mp4")
-            except OSError as exc:
-                result.error = f"Could not create temporary file: {exc}"
-                result.fallback_reason = fallback_reason
-                return result
-            if attempt_name == "smart":
-                args, method = _smart_convert_args(source, tmp_path, probe)
-            else:
-                args = _deep_transcode_args(source, tmp_path, probe, out_ext=".mp4")
-            ok, canceled, error = _run_attempt(
-                args, tmp_path, cancel_event, timeout=timeout, output_budget=output_budget
-            )
-            if canceled:
-                result.canceled = True
-                result.error = "Cancelled."
-                return result
-            if not ok:
-                if attempt_name == "smart":
-                    fallback_reason = f"Smart conversion failed: {error}"
-                    continue
-                result.error = f"Conversion failed: {error}"
-                result.fallback_reason = fallback_reason
-                return result
-            expected_stat = os.lstat(tmp_path)
-            # Verify the temp file BEFORE publishing it under its final name.
-            report = verify_video(tmp_path, cancel_event=cancel_event)
-            if cancel_event is not None and cancel_event.is_set():
-                result.canceled = True
-                result.error = "Cancelled."
-                return result
-            if report.verified:
-                try:
-                    published = publish_output(
-                        tmp_path,
-                        dest_dir,
-                        source.stem,
-                        "_converted",
-                        ".mp4",
-                        expected_stat=expected_stat,
-                        source_mode=source_mode,
-                        cancel_event=cancel_event,
-                    )
-                except InterruptedError:
+            while True:
+                if cancel_event is not None and cancel_event.is_set():
                     result.canceled = True
                     result.error = "Cancelled."
                     return result
+                attempt_probe = current_probe()
+                try:
+                    tmp_path = _fresh_temp_in(workdir, ".mp4")
                 except OSError as exc:
-                    result.error = f"Could not save output: {exc}"
+                    result.error = f"Could not create temporary file: {exc}"
                     result.fallback_reason = fallback_reason
                     return result
-                result.success = True
-                result.output = published
-                result.method = method
-                result.removed = removed
+                if attempt_name == "smart":
+                    args, method = _smart_convert_args(source, tmp_path, attempt_probe)
+                else:
+                    args = _deep_transcode_args(source, tmp_path, attempt_probe, out_ext=".mp4")
+                ok, canceled, error = _run_attempt(
+                    args, tmp_path, cancel_event, timeout=timeout, output_budget=output_budget
+                )
+                if canceled:
+                    result.canceled = True
+                    result.error = "Cancelled."
+                    return result
+                if not ok:
+                    if note_missing_decoder(error, attempt_probe):
+                        continue
+                    if attempt_name == "smart":
+                        fallback_reason = f"Smart conversion failed: {error}"
+                        break
+                    result.error = f"Conversion failed: {error}"
+                    result.fallback_reason = fallback_reason
+                    return result
+                expected_stat = os.lstat(tmp_path)
+                # Verify the temp file BEFORE publishing it under its final name.
+                report = verify_video(tmp_path, cancel_event=cancel_event)
+                if cancel_event is not None and cancel_event.is_set():
+                    result.canceled = True
+                    result.error = "Cancelled."
+                    return result
+                if report.verified:
+                    try:
+                        published = publish_output(
+                            tmp_path,
+                            dest_dir,
+                            source.stem,
+                            "_converted",
+                            ".mp4",
+                            expected_stat=expected_stat,
+                            source_mode=source_mode,
+                            cancel_event=cancel_event,
+                        )
+                    except InterruptedError:
+                        result.canceled = True
+                        result.error = "Cancelled."
+                        return result
+                    except OSError as exc:
+                        result.error = f"Could not save output: {exc}"
+                        result.fallback_reason = fallback_reason
+                        return result
+                    removed_out = list(removed) + _skipped_audio_labels(skipped_codecs)
+                    result.success = True
+                    result.output = published
+                    result.method = method
+                    result.removed = removed_out
+                    result.verification = report
+                    result.fallback_reason = fallback_reason
+                    result.message = _removed_summary(removed_out) + _skipped_audio_note(skipped_codecs)
+                    if fallback_reason:
+                        result.message += " The smart remux was not possible, so it was transcoded to H.264/AAC."
+                    elif method in ("remux", "remux-audio"):
+                        result.message += (
+                            " Smart mode copies the audited video bitstream and re-encodes audio to fresh AAC; "
+                            "tick Always re-encode for codec-level scrubbing."
+                        )
+                    return result
+                if attempt_name == "smart":
+                    fallback_reason = "Smart conversion could not be verified clean: " + "; ".join(report.issues)
+                    break
+                result.error = report.as_text()
                 result.verification = report
                 result.fallback_reason = fallback_reason
-                result.message = _removed_summary(removed)
-                if fallback_reason:
-                    result.message += " The smart remux was not possible, so it was transcoded to H.264/AAC."
-                elif method in ("remux", "remux-audio"):
-                    result.message += (
-                        " Smart mode copies the audited video bitstream and re-encodes audio to fresh AAC; "
-                        "tick Always re-encode for codec-level scrubbing."
-                    )
                 return result
-            if attempt_name == "smart":
-                fallback_reason = "Smart conversion could not be verified clean: " + "; ".join(report.issues)
-                continue
-            result.error = report.as_text()
-            result.verification = report
-            result.fallback_reason = fallback_reason
-            return result
         finally:
             cleanup_workdir(workdir)
 

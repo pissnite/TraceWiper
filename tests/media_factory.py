@@ -465,3 +465,138 @@ def rotation_of(stream: dict) -> int | None:
 
 def temp_leftovers(directory: Path) -> list[Path]:
     return [p for p in directory.iterdir() if p.name.startswith(".tracewiper-")]
+
+
+# ---------------------------------------------------------------------------
+# Metadata-inspector fixtures
+# ---------------------------------------------------------------------------
+
+
+def add_jpeg_xmp(path: Path, xmp: bytes) -> Path:
+    """Insert an APP1 XMP segment immediately after the JPEG SOI marker."""
+    data = path.read_bytes()
+    if not data.startswith(b"\xff\xd8"):
+        raise AssertionError("JPEG fixture is missing SOI")
+    payload = b"http://ns.adobe.com/xap/1.0/\x00" + xmp
+    if len(payload) + 2 > 0xFFFF:
+        raise AssertionError("XMP fixture is too large for one JPEG APP1 segment")
+    segment = b"\xff\xe1" + struct.pack(">H", len(payload) + 2) + payload
+    path.write_bytes(data[:2] + segment + data[2:])
+    return path
+
+
+def camera_exif_with_thumbnail(orientation: int = 1) -> bytes:
+    """Build camera-style TIFF EXIF (ExifIFD/GPS/IFD1 thumbnail), little endian."""
+    import io as _io
+
+    thumb_buf = _io.BytesIO()
+    base_image(32, 24).save(thumb_buf, format="JPEG", quality=80)
+    thumbnail = thumb_buf.getvalue()
+
+    def ascii_val(text: str) -> tuple[int, int, bytes]:
+        raw = text.encode("ascii") + b"\x00"
+        return 2, len(raw), raw
+
+    def undef_val(raw: bytes) -> tuple[int, int, bytes]:
+        return 7, len(raw), raw
+
+    def short_val(value: int) -> tuple[int, int, bytes]:
+        return 3, 1, struct.pack("<H", value)
+
+    def byte_val(value: int) -> tuple[int, int, bytes]:
+        return 1, 1, bytes([value])
+
+    def rational_val(*pairs: tuple[int, int]) -> tuple[int, int, bytes]:
+        return 5, len(pairs), b"".join(struct.pack("<II", n, d) for n, d in pairs)
+
+    ifd0_entries = [
+        (0x010F, *ascii_val("CamMake")),
+        (0x0110, *ascii_val("CamModel")),
+        (0x0112, *short_val(orientation)),
+        (0x0131, *ascii_val("CamSoftware")),
+        (0x013B, *ascii_val("CamArtist")),
+        (0x8298, *ascii_val("CamCopyright")),
+        (0x8769, 4, 1, b"EXIF_PTR"),  # patched after offsets are known
+        (0x8825, 4, 1, b"GPS_PTR"),
+    ]
+    exif_entries = [
+        (0x9003, *ascii_val("2024:05:06 07:08:09")),
+        (0x927C, *undef_val(b"MAKERNOTE-CANARY-BYTES")),
+        (0x9286, *undef_val(b"ASCII\x00\x00\x00CamUserComment")),
+        (0xA430, *ascii_val("CamOwner")),
+        (0xA431, *ascii_val("CamSerial")),
+        (0xA434, *ascii_val("CamLens")),
+        (0xA435, *ascii_val("CamLensSerial")),
+    ]
+    gps_entries = [
+        (1, *ascii_val("N")),
+        (2, *rational_val((12, 1), (34, 1), (56, 1))),
+        (3, *ascii_val("E")),
+        (4, *rational_val((45, 1), (6, 1), (7, 1))),
+        (5, *byte_val(0)),
+        (6, *rational_val((1234, 10))),
+        (27, *undef_val(b"ASCII\x00\x00\x00GPS")),
+    ]
+    ifd1_entries = [
+        (0x0103, *short_val(6)),
+        (0x0201, 4, 1, b"THUMB_OFF"),
+        (0x0202, 4, 1, struct.pack("<I", len(thumbnail))),
+    ]
+    ifds = [ifd0_entries, exif_entries, gps_entries, ifd1_entries]
+    ifd_offsets = []
+    cursor = 8
+    for entries in ifds:
+        ifd_offsets.append(cursor)
+        cursor += 2 + 12 * len(entries) + 4
+    data_start = cursor
+    external_size = 0
+    for entries in ifds:
+        for _tag, _typ, _count, data in entries:
+            if data in (b"EXIF_PTR", b"GPS_PTR", b"THUMB_OFF"):
+                continue
+            if len(data) > 4:
+                external_size += len(data)
+                if len(data) & 1:
+                    external_size += 1
+    thumbnail_offset = data_start + external_size
+    pointers = {
+        b"EXIF_PTR": ifd_offsets[1],
+        b"GPS_PTR": ifd_offsets[2],
+        b"THUMB_OFF": thumbnail_offset,
+    }
+    data_area = bytearray()
+    ifd_bytes = []
+    for ifd_index, entries in enumerate(ifds):
+        entries = sorted(entries, key=lambda item: item[0])
+        table = bytearray(struct.pack("<H", len(entries)))
+        for tag, typ, count, data in entries:
+            if data in pointers:
+                raw4 = struct.pack("<I", pointers[data])
+            elif len(data) <= 4:
+                raw4 = data + b"\x00" * (4 - len(data))
+            else:
+                offset = data_start + len(data_area)
+                raw4 = struct.pack("<I", offset)
+                data_area += data
+                if len(data) & 1:
+                    data_area += b"\x00"
+            table += struct.pack("<HHI", tag, typ, count) + raw4
+        next_ifd = ifd_offsets[3] if ifd_index == 0 else 0
+        table += struct.pack("<I", next_ifd)
+        ifd_bytes.append(bytes(table))
+    tiff = bytearray(b"II*\x00" + struct.pack("<I", 8))
+    tiff += b"".join(ifd_bytes)
+    tiff += data_area
+    tiff += thumbnail
+    return bytes(tiff)
+
+
+def save_camera_jpeg(path: Path, *, orientation: int = 1) -> Path:
+    base_image(132, 96).save(
+        path,
+        format="JPEG",
+        quality=92,
+        exif=b"Exif\x00\x00" + camera_exif_with_thumbnail(orientation),
+        comment=b"CamComment",
+    )
+    return path

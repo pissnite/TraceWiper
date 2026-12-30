@@ -15,7 +15,12 @@ not write logs or telemetry, and never modifies originals.
   FFmpeg and TraceWiper's own JPEG/PNG/WebP/MP4 parsers. Input and output byte
   budgets, decoded-pixel/memory estimates, FFmpeg processing deadlines,
   process-group cancellation, and core/CPU (optionally AS/FSIZE) rlimits reduce
-  accidental resource exhaustion. Native helpers still run with the user's
+  accidental resource exhaustion. The read-only Metadata Inspector applies the
+  same input byte budgets, refuses symlinks/non-regular files (`O_NOFOLLOW`),
+  bounds EXIF/TIFF/MP4/PNG-text parsing, limits field count/value length, and
+  extracts XMP with bounded regular expressions rather than an XML parser.
+  Displayed values are rendered as plain text and truncated; no metadata value
+  is interpreted as HTML. Native helpers still run with the user's
   privileges: there is no seccomp/bubblewrap sandbox yet, so a memory-safety bug
   in a bundled native parser has the same impact as any local media-player bug.
 - **Outputs:** written to 0600 files inside a 0700 private temporary directory
@@ -31,6 +36,10 @@ not write logs or telemetry, and never modifies originals.
   0600). Group/world-writable destination directories without the sticky bit
   are refused. Stale `.tracewiper-*` work directories are swept at the start of
   a batch, and tracked work directories are removed on exit/SIGTERM.
+- **Metadata Inspector:** metadata inspection is local and read-only. It makes
+  no network requests. The "Open in OpenStreetMap" button only opens a URL in
+  the user's browser when explicitly clicked; no coordinates are sent by
+  TraceWiper itself.
 - **Frozen AppImage:** only bundled FFmpeg/FFprobe (including the bundled
   `libav*.so*` shared libraries) and jpegtran are used; `TRACEWIPER_*`
   environment overrides are ignored and `AppRun` clears `LD_PRELOAD`,

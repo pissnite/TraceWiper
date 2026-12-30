@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import os
+import signal
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -48,6 +50,7 @@ def test_source_self_test_with_system_ffmpeg() -> None:
     assert "video clean (lossless): OK" in proc.stdout
     assert "video clean (deep): OK" in proc.stdout
     assert "video convert (MP4): OK" in proc.stdout
+    assert "metadata inspector (before/after diff): OK" in proc.stdout
     assert "SELFTEST OK" in proc.stdout
 
 
@@ -108,7 +111,7 @@ def test_appimage_version_and_self_test() -> None:
     assert os.access(APPIMAGE, os.X_OK)
     version = _run([APPIMAGE, "--appimage-extract-and-run", "--version"], timeout=90)
     assert version.returncode == 0, version.stdout
-    assert "TraceWiper 1.0.3" in version.stdout
+    assert "TraceWiper 1.1.0" in version.stdout
 
     proc = _run([APPIMAGE, "--appimage-extract-and-run", "--self-test", str(demo)], timeout=240)
     assert proc.returncode == 0, proc.stdout
@@ -118,6 +121,7 @@ def test_appimage_version_and_self_test() -> None:
     assert "video clean (lossless): OK" in proc.stdout
     assert "video clean (deep): OK" in proc.stdout
     assert "video convert (MP4): OK" in proc.stdout
+    assert "metadata inspector (before/after diff): OK" in proc.stdout
     assert "SELFTEST OK" in proc.stdout
 
 
@@ -149,6 +153,66 @@ def test_appimage_gui_smoke_offscreen_and_native() -> None:
         assert native.returncode == 0, native.stdout
 
 
+@pytest.mark.packaging
+def test_appimage_normal_launch_stays_alive_without_traceback(tmp_path: Path) -> None:
+    if not APPIMAGE.is_file():
+        pytest.skip("AppImage has not been built yet")
+    env = os.environ.copy()
+    env["QT_QPA_PLATFORM"] = "offscreen"
+    env.pop("TRACEWIPER_SMOKE_TEST", None)
+    log_path = tmp_path / "launch.log"
+    with open(log_path, "w", encoding="utf-8", errors="replace") as log_handle:
+        proc = subprocess.Popen(
+            [str(APPIMAGE), "--appimage-extract-and-run"],
+            cwd=str(ROOT),
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=log_handle,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+        pgid = proc.pid
+        try:
+            time.sleep(4)
+            alive = proc.poll() is None
+            for sig, wait_seconds in ((signal.SIGTERM, 2), (signal.SIGKILL, 5)):
+                try:
+                    os.killpg(pgid, sig)
+                except OSError:
+                    pass
+                try:
+                    proc.wait(timeout=wait_seconds)
+                except subprocess.TimeoutExpired:
+                    continue
+                # The process leader may exit while a child in the group still
+                # holds resources; always send the final SIGKILL to the group.
+                if sig == signal.SIGTERM:
+                    try:
+                        os.killpg(pgid, signal.SIGKILL)
+                    except OSError:
+                        pass
+                    try:
+                        proc.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        pass
+                    break
+        finally:
+            try:
+                os.killpg(pgid, signal.SIGKILL)
+            except OSError:
+                pass
+            if proc.poll() is None:
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    pass
+    output = log_path.read_text(encoding="utf-8", errors="replace")
+    assert alive, f"AppImage exited during normal startup: {output}"
+    assert "Traceback" not in output
+    assert "NameError" not in output
+    assert "Failed to execute script" not in output
+
+
 def test_source_self_test_without_demo_exercises_video_pipeline() -> None:
     import shutil
 
@@ -171,6 +235,7 @@ def test_source_self_test_without_demo_exercises_video_pipeline() -> None:
     assert "video clean (lossless): OK" in proc.stdout
     assert "video clean (deep): OK" in proc.stdout
     assert "video convert (MP4): OK" in proc.stdout
+    assert "metadata inspector (before/after diff): OK" in proc.stdout
     assert "PIL.ImageMath is not imported: OK" in proc.stdout
     assert "SELFTEST OK" in proc.stdout
 

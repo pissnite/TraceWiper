@@ -654,6 +654,7 @@ POLICY_NOTES: list[str] = [
     'PNG color/HDR chunks (gAMA, sRGB, cHRM, cICP, mDCV, cLLI) and ICC profiles are removed; HDR/wide-gamut PNG appearance may change.',
     'Default image limits: 256 MB compressed input, 512 MB output, 100 megapixels total (source builds can raise the byte limits with TRACEWIPER_MAX_IMAGE_INPUT_MB / TRACEWIPER_MAX_IMAGE_OUTPUT_MB).',
     'TraceWiper creates no logs, telemetry or network calls.',
+    'Metadata Inspector is read-only and displays values as plain text (truncated to 300 characters). Its map button opens OpenStreetMap in your browser only when clicked; the app itself makes no network calls.',
 ]
 
 
